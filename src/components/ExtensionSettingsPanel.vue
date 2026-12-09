@@ -1,0 +1,178 @@
+<script setup lang="ts">
+import { ref } from 'vue';
+import {
+  READER_THEMES,
+  type DiffLayoutMode,
+  type FontPairingMode,
+  type MarkdownRendererMode,
+  type ReaderThemeId,
+  type SettingsStore,
+} from '../host/settings-store';
+import { useI18n } from '../i18n';
+import type { MessageKey } from '../i18n/types';
+import type { ReaderController } from '../state/reader-controller';
+
+const props = defineProps<{
+  controller: ReaderController;
+  settings: SettingsStore;
+}>();
+
+const { t } = useI18n();
+const expanded = ref(false);
+
+function themeName(id: ReaderThemeId): string {
+  return t(`appearance.theme.${id}` as MessageKey);
+}
+
+function onToggleBubble(e: Event) {
+  const checked = (e.target as HTMLInputElement).checked;
+  void props.settings.update({ showFloatingBubble: checked });
+}
+
+function onThemeChange(e: Event) {
+  const val = (e.target as HTMLSelectElement).value as ReaderThemeId;
+  void props.settings.update({ theme: val });
+}
+
+function onFontPairingChange(e: Event) {
+  const val = (e.target as HTMLSelectElement).value as FontPairingMode;
+  void props.settings.update({ fontPairing: val });
+}
+
+function onRendererChange(e: Event) {
+  const val = (e.target as HTMLSelectElement).value as MarkdownRendererMode;
+  void props.settings.update({ markdownRenderer: val });
+}
+
+function onDiffLayoutChange(e: Event) {
+  const val = (e.target as HTMLSelectElement).value as DiffLayoutMode;
+  props.controller.setDiffLayout(val);
+}
+
+function onFloorLimitChange(e: Event) {
+  const val = Number((e.target as HTMLInputElement).value);
+  if (Number.isFinite(val)) {
+    void props.settings.update({ defaultFloorLimit: val });
+  }
+}
+</script>
+
+<template>
+  <div class="ttpr-settings-card inline-drawer">
+    <div
+      class="inline-drawer-toggle inline-drawer-header ttpr-settings-header"
+      role="button"
+      tabindex="0"
+      @click="expanded = !expanded"
+      @keydown.enter.prevent="expanded = !expanded"
+    >
+      <b>{{ t('settings.title') }}</b>
+      <div
+        class="inline-drawer-icon fa-solid interactable"
+        :class="expanded ? 'fa-circle-chevron-up up' : 'fa-circle-chevron-down down'"
+      />
+    </div>
+
+    <div v-show="expanded" class="inline-drawer-content ttpr-settings-body">
+      <div class="ttpr-setting-row">
+        <button
+          type="button"
+          class="menu_button ttpr-settings-open-btn"
+          @click="controller.open()"
+        >
+          {{ t('settings.openReader') }}
+        </button>
+      </div>
+
+      <div class="ttpr-setting-field">
+        <label>{{ t('appearance.themes') }}</label>
+        <select
+          class="text_pole"
+          :value="settings.state.theme"
+          @change="onThemeChange"
+        >
+          <option v-for="th in READER_THEMES" :key="th.id" :value="th.id">
+            {{ themeName(th.id) }}
+          </option>
+        </select>
+      </div>
+
+      <div class="ttpr-setting-field">
+        <label>{{ t('appearance.fontPairing') }}</label>
+        <select
+          class="text_pole"
+          :value="settings.state.fontPairing"
+          @change="onFontPairingChange"
+        >
+          <option value="theme">{{ t('appearance.font.theme') }}</option>
+          <option value="editorial">{{ t('appearance.font.editorial') }}</option>
+          <option value="serif">{{ t('appearance.font.serif') }}</option>
+          <option value="sans">{{ t('appearance.font.sans') }}</option>
+          <option value="system">{{ t('appearance.font.system') }}</option>
+          <option value="host">{{ t('appearance.font.host') }}</option>
+        </select>
+      </div>
+
+      <label class="ttpr-setting-check">
+        <input
+          type="checkbox"
+          :checked="settings.state.showFloatingBubble"
+          @change="onToggleBubble"
+        />
+        <span>{{ t('settings.showBubble') }}</span>
+      </label>
+      <div class="ttpr-setting-hint">{{ t('settings.showBubbleHint') }}</div>
+
+      <div class="ttpr-setting-row">
+        <button
+          type="button"
+          class="menu_button ttpr-settings-secondary-btn"
+          @click="settings.resetBubblePosition()"
+        >
+          {{ t('settings.resetBubblePos') }}
+        </button>
+      </div>
+
+      <div class="ttpr-setting-field">
+        <label>{{ t('settings.renderer') }}</label>
+        <select
+          class="text_pole"
+          :value="settings.state.markdownRenderer"
+          @change="onRendererChange"
+        >
+          <option value="gfm">{{ t('settings.rendererGfm') }}</option>
+          <option value="legacy">{{ t('settings.rendererLegacy') }}</option>
+        </select>
+        <div class="ttpr-setting-hint">{{ t('settings.rendererHint') }}</div>
+      </div>
+
+      <div class="ttpr-setting-field">
+        <label>{{ t('settings.defaultDiffLayout') }}</label>
+        <select
+          class="text_pole"
+          :value="settings.state.defaultDiffLayout"
+          @change="onDiffLayoutChange"
+        >
+          <option value="unified">{{ t('diff.unified') }}</option>
+          <option value="split">{{ t('diff.split') }}</option>
+        </select>
+      </div>
+
+      <div class="ttpr-setting-field">
+        <label>{{ t('settings.defaultFloors') }}</label>
+        <input
+          type="number"
+          class="text_pole"
+          min="5"
+          max="50"
+          :value="settings.state.defaultFloorLimit"
+          @change="onFloorLimitChange"
+        />
+      </div>
+
+      <div class="ttpr-setting-hint ttpr-setting-storage-note">
+        {{ t('settings.storageHint') }}
+      </div>
+    </div>
+  </div>
+</template>

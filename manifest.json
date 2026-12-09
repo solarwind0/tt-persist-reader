@@ -1,0 +1,13 @@
+{
+  "display_name": "TauriTavern Persist Reader",
+  "loading_order": 100,
+  "requires": [],
+  "optional": [],
+  "js": "dist/index.js",
+  "css": "dist/style.css",
+  "author": "solarwind0",
+  "version": "0.1.0",
+  "homePage": "https://github.com/solarwind0/tt-persist-reader",
+  "auto_update": false,
+  "minimum_client_version": "1.16.0"
+}

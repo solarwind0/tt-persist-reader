@@ -1,0 +1,7 @@
+node_modules/
+*.tsbuildinfo
+.DS_Store
+*.local
+.vscode/*
+!.vscode/extensions.json
+# Note: dist/ is intentionally NOT ignored so the repo can be installed directly via TauriTavern's Git extension installer.
