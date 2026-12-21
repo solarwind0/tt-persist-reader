@@ -379,9 +379,21 @@ export function createReaderController(
     diffState.value = { status: 'loading', baseFile: null, targetFile: null, result: null };
 
     try {
+      const baseManifest = compareBaseManifest.value;
+      const targetManifest = compareTargetManifest.value;
+      const baseEntry = baseManifest?.byPath.get(path);
+      const targetEntry = targetManifest?.byPath.get(path);
+
+      const baseKnownMissing = Boolean(
+        baseManifest && ((!baseManifest.mayBeIncomplete && !baseEntry) || baseEntry?.deletedInTarget),
+      );
+      const targetKnownMissing = Boolean(
+        targetManifest && ((!targetManifest.mayBeIncomplete && !targetEntry) || targetEntry?.deletedInTarget),
+      );
+
       const [baseFile, targetFile] = await Promise.all([
-        readCachedFile(base.runId, path),
-        readCachedFile(target.runId, path),
+        baseKnownMissing ? Promise.resolve(null) : readCachedFile(base.runId, path),
+        targetKnownMissing ? Promise.resolve(null) : readCachedFile(target.runId, path),
       ]);
       if (myToken !== fileLoadToken) return;
 

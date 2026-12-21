@@ -47,7 +47,7 @@ interface ParsedPersistentChange {
   bytes?: number;
 }
 
-const CONVENTION_FALLBACK_PATHS = ['persist/index.md', 'persist/state.md', 'persist/summaries.md'];
+const CONVENTION_FALLBACK_PATHS = ['persist/index.md', 'persist/state.md'];
 const MAX_CHAIN_HOPS = 32;
 const FILE_LEVEL_RESOURCE_TOOLS = new Set([
   'workspace.read_file',
@@ -277,7 +277,7 @@ function basename(path: string): string {
  * 1) Replay persistent_changes_committed along the persistBaseStateId ancestor chain
  * 2) Merge workspace.list_files tool results (also acts as anchor when older ancestors are unloaded/pruned)
  * 3) Merge workspace_file_written / workspace_patch_applied persist/ paths
- * 4) Probe convention files (persist/index.md, persist/state.md, persist/summaries.md) if not explicitly deleted
+ * 4) Only if Layers 1-3 discovered zero files, probe convention entrypoints (persist/index.md, persist/state.md)
  */
 export async function discoverPersistManifest(
   target: SwipeVersion,
@@ -405,18 +405,22 @@ export async function discoverPersistManifest(
     }
   }
 
-  // Layer 4: Convention fallback probes (only probe files not already discovered and not explicitly deleted)
-  for (const probePath of CONVENTION_FALLBACK_PATHS) {
-    if (liveFiles.has(probePath) || deletedInTarget.has(probePath)) continue;
-    const probed = await deps.readWorkspaceFile(target.runId, probePath).catch(() => null);
-    if (probed) {
-      sourcesUsed.add('fallback');
-      liveFiles.set(probePath, {
-        sha256: probed.sha256,
-        bytes: probed.text.length,
-        source: 'fallback',
-      });
-      collectParentDirectories(probePath, knownDirectories);
+  // Layer 4: True last-resort fallback probes ONLY when Layers 1-3 discovered zero files.
+  // Never speculatively probe guessed paths when files are already known, because missing-file
+  // Tauri invoke errors trigger TauriTavern's global backend-error toast notifications.
+  if (liveFiles.size === 0) {
+    for (const probePath of CONVENTION_FALLBACK_PATHS) {
+      if (deletedInTarget.has(probePath)) continue;
+      const probed = await deps.readWorkspaceFile(target.runId, probePath).catch(() => null);
+      if (probed) {
+        sourcesUsed.add('fallback');
+        liveFiles.set(probePath, {
+          sha256: probed.sha256,
+          bytes: probed.text.length,
+          source: 'fallback',
+        });
+        collectParentDirectories(probePath, knownDirectories);
+      }
     }
   }
 

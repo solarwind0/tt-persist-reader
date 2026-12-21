@@ -265,4 +265,37 @@ describe('4-layer manifest discovery and chain replay', () => {
     expect(charDir?.children.map((c) => c.name)).toEqual(['profile.md', 'relationships.md']);
     expect(charDir?.changedDescendants).toBe(1);
   });
+
+  it('does not speculatively probe missing convention files when Layers 1-3 already discovered files', async () => {
+    const v1 = makeVersion(2, 'run_p1', 'state-p1', null);
+    const floors = wrapFloors([v1]);
+    const probedPaths: string[] = [];
+
+    const deps: ManifestDiscoveryDeps = {
+      getRunEvents: async () => [
+        {
+          seq: 1,
+          type: 'persistent_changes_committed',
+          payload: {
+            changes: [
+              { kind: 'added', path: 'persist/index.md', sha256: 'sha-1' },
+              { kind: 'added', path: 'persist/memory/summaries.md', sha256: 'sha-2' },
+            ],
+          },
+        },
+      ],
+      readWorkspaceFile: async (_runId, path) => {
+        probedPaths.push(path);
+        return null;
+      },
+    };
+
+    const manifest = await discoverPersistManifest(v1, floors, deps);
+    expect(manifest.files.map((f) => f.path)).toEqual([
+      'persist/index.md',
+      'persist/memory/summaries.md',
+    ]);
+    // Zero speculative readWorkspaceFile calls -> no spurious TauriTavern backend-error toasts!
+    expect(probedPaths).toEqual([]);
+  });
 });
