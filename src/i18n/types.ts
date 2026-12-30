@@ -17,6 +17,8 @@ export interface Messages {
   'app.switchToLatest': string;
   'app.dismiss': string;
   'app.pruneHint': string;
+  'app.refreshFailed': string;
+  'app.loadEarlierFailed': string;
 
   'versions.title': string;
   'versions.floor': string;
@@ -35,6 +37,10 @@ export interface Messages {
   'versions.exitCompare': string;
   'versions.moreSwipes': string;
   'versions.hideSwipes': string;
+  'versions.parentNotLoaded': string;
+  'versions.parentUnavailable': string;
+  'versions.loadParent': string;
+  'versions.noParent': string;
 
   'meta.stateId': string;
   'meta.baseId': string;
@@ -54,12 +60,16 @@ export interface Messages {
   'files.badgeModified': string;
   'files.badgeDeleted': string;
   'files.badgeUnchanged': string;
+  'files.badgeUnknown': string;
   'files.sourceReplay': string;
   'files.sourceList': string;
   'files.sourceEvents': string;
   'files.sourceFallback': string;
   'files.sourceManual': string;
   'files.prunedWarning': string;
+  'files.manifestIncomplete': string;
+  'files.workspaceUnavailable': string;
+  'files.workspaceSuspectedSlim': string;
 
   'reader.selectFile': string;
   'reader.fileNotFound': string;
@@ -84,6 +94,11 @@ export interface Messages {
   'reader.linesStats': string;
   'reader.externalLinkBlocked': string;
   'reader.linkNotFound': string;
+  'reader.linkUnconfirmed': string;
+  'reader.fileUnavailable': string;
+  'reader.copyFailed': string;
+  'reader.legacyTocUnavailable': string;
+  'reader.loadEarlierEmpty': string;
   'reader.rendererGfm': string;
   'reader.rendererLegacy': string;
 
@@ -106,6 +121,12 @@ export interface Messages {
   'diff.tooLargeNotice': string;
   'diff.diffForce': string;
   'diff.fastPathHint': string;
+  'diff.selectFile': string;
+  'diff.unknownPresence': string;
+  'diff.contentUnavailable': string;
+  'diff.trailingNewlineAdded': string;
+  'diff.trailingNewlineRemoved': string;
+  'diff.lineEndingOnly': string;
 
   'mobile.tabVersions': string;
   'mobile.tabFiles': string;

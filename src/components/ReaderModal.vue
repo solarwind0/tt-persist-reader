@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { shortId } from '../core/versions';
 import { READER_THEMES, type SettingsStore } from '../host/settings-store';
 import { useI18n } from '../i18n';
@@ -20,8 +20,14 @@ const props = defineProps<{
 const { t } = useI18n();
 const showAppearance = ref(false);
 const showMetaInfo = ref(false);
+const bannerDismissed = ref(false);
+const triedLoadEarlier = ref(false);
+
+const modalEl = ref<HTMLElement | null>(null);
 const appearanceWrapEl = ref<HTMLElement | null>(null);
 const metaWrapEl = ref<HTMLElement | null>(null);
+
+let previouslyFocusedEl: HTMLElement | null = null;
 
 const activeVersion = computed(() => props.controller.selectedVersion.value);
 
@@ -39,19 +45,142 @@ const shortSelectedPath = computed(() => {
   return p.startsWith('persist/') ? p.slice('persist/'.length) : p;
 });
 
+const nonBlockingError = computed<string | null>(() => {
+  if (props.controller.floors.value.length === 0) return null;
+  return props.controller.refreshError?.value || props.controller.globalError.value || null;
+});
+
+const visibleErrorBanner = computed<string | null>(() =>
+  bannerDismissed.value ? null : nonBlockingError.value,
+);
+
+watch(
+  [nonBlockingError, () => props.controller.loading.value],
+  ([err, isLoading]) => {
+    if (isLoading || err !== null) {
+      bannerDismissed.value = false;
+    }
+  },
+);
+
+watch(
+  () => props.controller.floors.value.length,
+  (len) => {
+    if (len > 0) {
+      triedLoadEarlier.value = false;
+    }
+  },
+);
+
+function getFocusableElements(root: HTMLElement): HTMLElement[] {
+  const selectors = [
+    'button:not([disabled])',
+    '[href]',
+    'input:not([disabled])',
+    'select:not([disabled])',
+    'textarea:not([disabled])',
+    '[tabindex]:not([tabindex="-1"])',
+  ].join(',');
+  return Array.from(root.querySelectorAll<HTMLElement>(selectors)).filter(
+    (el) => !el.hasAttribute('hidden') && el.getAttribute('aria-hidden') !== 'true',
+  );
+}
+
+function focusModalElement() {
+  const modal = modalEl.value;
+  if (!modal) return;
+  if (!modal.contains(document.activeElement)) {
+    modal.focus({ preventScroll: true });
+  }
+}
+
+// Pre-flush: capture trigger focus before modal DOM mounts, and close popovers on close
+watch(
+  () => props.controller.isOpen.value,
+  (open) => {
+    if (open) {
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && (!modalEl.value || !modalEl.value.contains(active))) {
+        previouslyFocusedEl = active;
+      }
+    } else {
+      showAppearance.value = false;
+      showMetaInfo.value = false;
+      triedLoadEarlier.value = false;
+    }
+  },
+);
+
+// Post-flush: move focus into modal on open, restore focus on close
+watch(
+  () => props.controller.isOpen.value,
+  (open) => {
+    if (open) {
+      focusModalElement();
+    } else {
+      const toRestore = previouslyFocusedEl;
+      previouslyFocusedEl = null;
+      if (toRestore && toRestore.isConnected) {
+        toRestore.focus({ preventScroll: true });
+      }
+    }
+  },
+  { flush: 'post' },
+);
+
 function toggleFocusMode() {
   void props.settings.update({ focusMode: !props.settings.state.focusMode });
+}
+
+function toggleAppearance() {
+  showAppearance.value = !showAppearance.value;
+  if (showAppearance.value) showMetaInfo.value = false;
+}
+
+function toggleMetaInfo() {
+  showMetaInfo.value = !showMetaInfo.value;
+  if (showMetaInfo.value) showAppearance.value = false;
+}
+
+async function onLoadEarlierFromEmpty() {
+  triedLoadEarlier.value = true;
+  await props.controller.loadEarlierFloors();
 }
 
 function onKeyDown(e: KeyboardEvent) {
   if (!props.controller.isOpen.value) return;
   if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation();
+    e.stopImmediatePropagation?.();
     if (showAppearance.value) {
       showAppearance.value = false;
     } else if (showMetaInfo.value) {
       showMetaInfo.value = false;
     } else {
       props.controller.close();
+    }
+    return;
+  }
+
+  if (e.key === 'Tab' && modalEl.value) {
+    const focusables = getFocusableElements(modalEl.value);
+    if (focusables.length === 0) {
+      e.preventDefault();
+      modalEl.value.focus({ preventScroll: true });
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement as HTMLElement | null;
+    if (e.shiftKey) {
+      if (!active || active === first || active === modalEl.value || !modalEl.value.contains(active)) {
+        e.preventDefault();
+        last.focus({ preventScroll: true });
+      }
+    } else if (!active || active === last || !modalEl.value.contains(active)) {
+      e.preventDefault();
+      first.focus({ preventScroll: true });
     }
   }
 }
@@ -67,13 +196,21 @@ function onDocumentPointerDown(e: MouseEvent) {
 }
 
 onMounted(() => {
-  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keydown', onKeyDown, true);
   document.addEventListener('pointerdown', onDocumentPointerDown);
+  if (props.controller.isOpen.value) {
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && (!modalEl.value || !modalEl.value.contains(active))) {
+      previouslyFocusedEl = active;
+    }
+    focusModalElement();
+  }
 });
 
 onUnmounted(() => {
-  window.removeEventListener('keydown', onKeyDown);
+  window.removeEventListener('keydown', onKeyDown, true);
   document.removeEventListener('pointerdown', onDocumentPointerDown);
+  previouslyFocusedEl = null;
 });
 </script>
 
@@ -86,7 +223,7 @@ onUnmounted(() => {
     :aria-label="t('app.title')"
     @click.self="controller.close()"
   >
-    <div class="ttpr-modal">
+    <div ref="modalEl" class="ttpr-modal" tabindex="-1">
       <!-- Calm Editorial Masthead -->
       <header class="ttpr-header">
         <div class="ttpr-header-left">
@@ -128,7 +265,7 @@ onUnmounted(() => {
               class="ttpr-meta-trigger"
               :class="{ 'is-active': showMetaInfo }"
               :title="t('appearance.metaDetails')"
-              @click="showMetaInfo = !showMetaInfo"
+              @click="toggleMetaInfo"
             >
               <Icon name="info" :size="13" />
               <span class="ttpr-mono">{{ shortId(activeVersion.stateId, 7) }}</span>
@@ -193,7 +330,7 @@ onUnmounted(() => {
               class="ttpr-appearance-btn"
               :class="{ 'is-active': showAppearance }"
               :title="t('appearance.title')"
-              @click="showAppearance = !showAppearance"
+              @click="toggleAppearance"
             >
               <span
                 class="ttpr-theme-dot"
@@ -219,7 +356,7 @@ onUnmounted(() => {
             :class="{ 'is-spinning': controller.loading.value }"
             :title="t('app.refresh')"
             :disabled="controller.loading.value"
-            @click="controller.refresh()"
+            @click="controller.refresh({ force: true })"
           >
             <Icon name="refresh" :size="15" />
           </button>
@@ -235,7 +372,7 @@ onUnmounted(() => {
         </div>
       </header>
 
-      <!-- Running & New Version Status Banners -->
+      <!-- Running, New Version & Non-Blocking Error Status Banners -->
       <div v-if="controller.isAgentRunning.value" class="ttpr-banner is-running">
         <span class="ttpr-pulse-dot" />
         <span>{{ t('app.runningBanner') }}</span>
@@ -255,6 +392,27 @@ onUnmounted(() => {
             type="button"
             class="ttpr-chip-btn"
             @click="controller.dismissNewVersionNotice()"
+          >
+            {{ t('app.dismiss') }}
+          </button>
+        </div>
+      </div>
+
+      <div v-if="visibleErrorBanner" class="ttpr-banner is-error" role="alert">
+        <span>{{ t('app.refreshFailed', { message: visibleErrorBanner }) }}</span>
+        <div class="ttpr-banner-actions">
+          <button
+            type="button"
+            class="ttpr-chip-btn"
+            :disabled="controller.loading.value"
+            @click="controller.refresh({ force: true })"
+          >
+            {{ t('app.refresh') }}
+          </button>
+          <button
+            type="button"
+            class="ttpr-chip-btn"
+            @click="bannerDismissed = true"
           >
             {{ t('app.dismiss') }}
           </button>
@@ -304,13 +462,35 @@ onUnmounted(() => {
         </div>
 
         <div v-else-if="controller.globalError.value && controller.floors.value.length === 0" class="ttpr-empty-state ttpr-error-text">
-          {{ controller.globalError.value }}
+          <p>{{ controller.globalError.value }}</p>
+          <button
+            type="button"
+            class="ttpr-btn"
+            @click="controller.refresh({ force: true })"
+          >
+            {{ t('app.refresh') }}
+          </button>
         </div>
 
         <div v-else-if="controller.floors.value.length === 0" class="ttpr-empty-state">
           <Icon name="book" :size="28" class="ttpr-empty-icon" />
           <p class="ttpr-empty-title">{{ t('app.emptyVersions') }}</p>
           <p class="ttpr-dim ttpr-empty-sub">{{ t('app.emptyVersionsHint') }}</p>
+          <p
+            v-if="triedLoadEarlier && !controller.hasMoreHistory.value && !controller.loadingEarlier.value"
+            class="ttpr-dim ttpr-small-text"
+          >
+            {{ t('reader.loadEarlierEmpty') }}
+          </p>
+          <button
+            v-if="controller.hasMoreHistory.value"
+            type="button"
+            class="ttpr-btn ttpr-empty-load-btn"
+            :disabled="controller.loadingEarlier.value"
+            @click="onLoadEarlierFromEmpty"
+          >
+            {{ controller.loadingEarlier.value ? t('versions.loadingEarlier') : t('versions.loadEarlier') }}
+          </button>
         </div>
 
         <div

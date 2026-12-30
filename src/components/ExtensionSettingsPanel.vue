@@ -51,8 +51,10 @@ function onDiffLayoutChange(e: Event) {
 
 function onFloorLimitChange(e: Event) {
   const val = Number((e.target as HTMLInputElement).value);
-  if (Number.isFinite(val)) {
-    void props.settings.update({ defaultFloorLimit: val });
+  if (!Number.isFinite(val)) return;
+  void props.settings.update({ defaultFloorLimit: val });
+  if (props.controller.isOpen.value || props.controller.floors.value.length > 0) {
+    void props.controller.refresh({ resetWindow: true });
   }
 }
 </script>

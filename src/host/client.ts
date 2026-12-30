@@ -11,6 +11,8 @@ import type {
   HostEventCallbacks,
   HostUnsubscribe,
   ReadWorkspaceFileResult,
+  RunEventPage,
+  RunEventPageRequest,
   SillyTavernContext,
   TauriTavernApi,
 } from './types';
@@ -38,7 +40,7 @@ export function getSillyTavernContext(): SillyTavernContext | null {
 
 export function isNotFoundError(err: unknown): boolean {
   const msg = String(err ?? '');
-  return /Not found|os error 2|ENOENT|cannot find the file|找不到指定的文件/i.test(msg);
+  return (err as { status?: number } | null)?.status === 404 || /\b404\b|Not found|os error 2|ENOENT|cannot find the file|找不到指定的文件/i.test(msg);
 }
 
 export function isDirectoryError(err: unknown): boolean {
@@ -50,7 +52,7 @@ const PURIFY_CONFIG: Record<string, unknown> = {
   USE_PROFILES: { html: true },
   FORBID_TAGS: ['script', 'style', 'iframe', 'object', 'embed', 'form', 'input', 'textarea', 'button', 'meta', 'link', 'base'],
   FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'onblur', 'srcdoc'],
-  ADD_ATTR: ['data-ttpr-href', 'data-ttpr-heading-id', 'target', 'rel'],
+  ADD_ATTR: ['data-ttpr-href', 'data-ttpr-heading-id', 'data-ttpr-fragment', 'target', 'rel'],
 };
 
 export function sanitizeHtmlSafe(dirty: string): string {
@@ -146,23 +148,28 @@ export function createHostClient(apiOverride?: TauriTavernApi | null): HostClien
     }
   }
 
-  async function readAllRunEvents(runId: string, maxPages = 16): Promise<AgentRunEvent[]> {
-    const api = getApi();
-    if (!api?.agent?.readEvents) {
-      return [];
+  async function readRunEvents(request: RunEventPageRequest): Promise<RunEventPage> {
+    const result = await getApi()?.agent?.readEvents?.(request);
+    const events = (result?.events ?? []).filter(event => Number.isSafeInteger(event.seq) && event.seq >= 0);
+    let minSeq: number | null = null;
+    let maxSeq: number | null = null;
+    for (const { seq } of events) {
+      if (minSeq === null || seq < minSeq) minSeq = seq;
+      if (maxSeq === null || seq > maxSeq) maxSeq = seq;
     }
+    return { events, minSeq, maxSeq };
+  }
+
+  async function readAllRunEvents(runId: string, maxPages = 16): Promise<AgentRunEvent[]> {
     const all: AgentRunEvent[] = [];
     let afterSeq = 0;
-    for (let page = 0; page < maxPages; page++) {
-      const res = await api.agent.readEvents({ runId, afterSeq, limit: 500 });
-      const batch = res?.events ?? [];
-      if (batch.length === 0) break;
-      all.push(...batch);
-      const lastSeq = batch[batch.length - 1]?.seq;
-      if (typeof lastSeq !== 'number' || lastSeq <= afterSeq || batch.length < 500) {
-        break;
-      }
-      afterSeq = lastSeq;
+    const budget = Number.isSafeInteger(maxPages) ? maxPages : 16;
+    for (let page = 0; page < budget; page++) {
+      const { events, maxSeq } = await readRunEvents({ runId, afterSeq, limit: 500 });
+      if (maxSeq === null || maxSeq <= afterSeq) break;
+      all.push(...events.filter(event => event.seq > afterSeq));
+      if (events.length < 500) break;
+      afterSeq = maxSeq;
     }
     return all;
   }
@@ -186,13 +193,18 @@ export function createHostClient(apiOverride?: TauriTavernApi | null): HostClien
     return res?.runs ?? [];
   }
 
-  function subscribeRun(runId: string, handler: (event: AgentRunEvent) => void): HostUnsubscribe | null {
+  function subscribeRun(
+    runId: string,
+    handler: (event: AgentRunEvent) => void,
+    options?: { afterSeq?: number },
+  ): HostUnsubscribe | null {
     const api = getApi();
     if (!api?.agent?.subscribe) {
       return null;
     }
     try {
       return api.agent.subscribe(runId, handler, {
+        ...options,
         onError: () => {
           // Swallow transient polling errors; controller degrades gracefully
         },
@@ -319,6 +331,7 @@ export function createHostClient(apiOverride?: TauriTavernApi | null): HostClien
     readHistoryTail,
     readHistoryBefore,
     readWorkspaceFile,
+    readRunEvents,
     readAllRunEvents,
     listRuns,
     subscribeRun,

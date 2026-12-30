@@ -2,7 +2,7 @@ import { createApp, type App as VueApp } from 'vue';
 import App from './App.vue';
 import ExtensionSettingsPanel from './components/ExtensionSettingsPanel.vue';
 import { createHostClient, waitForHostReady } from './host/client';
-import { createSettingsStore } from './host/settings-store';
+import { createSettingsStore, type SettingsStore } from './host/settings-store';
 import { createI18n, I18N_KEY, type I18nContext } from './i18n';
 import { createReaderController, type ReaderController } from './state/reader-controller';
 import './style.css';
@@ -10,15 +10,25 @@ import './style.css';
 const FLOATING_ROOT_ID = 'tt-persist-reader-root';
 const SETTINGS_ROOT_ID = 'tt-persist-reader-settings-root';
 const WAND_MENU_ITEM_ID = 'tt-persist-reader-wand-item';
+const REMOUNT_DEBOUNCE_MS = 50;
 
 let floatingApp: VueApp<Element> | null = null;
 let floatingMount: HTMLDivElement | null = null;
 let settingsApp: VueApp<Element> | null = null;
 let settingsMount: HTMLDivElement | null = null;
 let wandItem: HTMLDivElement | null = null;
-let wandObserver: MutationObserver | null = null;
-let settingsObserver: MutationObserver | null = null;
+let hostMountObserver: MutationObserver | null = null;
+let remountTimer: ReturnType<typeof setTimeout> | null = null;
 let controller: ReaderController | null = null;
+let settingsStore: SettingsStore | null = null;
+let i18nContext: I18nContext | null = null;
+
+let mounted = false;
+let bootstrapPromise: Promise<void> | null = null;
+let lifecycleEpoch = 0;
+
+let onPageHideListener: ((e: PageTransitionEvent) => void) | null = null;
+let onPageShowListener: ((e: PageTransitionEvent) => void) | null = null;
 
 function waitForDocumentReady(): Promise<void> {
   if (document.readyState !== 'loading') {
@@ -33,6 +43,11 @@ function mountWandMenuItem(ctrl: ReaderController, i18n: I18nContext): boolean {
   const menu = document.getElementById('extensionsMenu');
   if (!menu) return false;
 
+  if (wandItem && wandItem.isConnected && wandItem.parentElement === menu) {
+    return true;
+  }
+
+  wandItem?.remove();
   document.getElementById(WAND_MENU_ITEM_ID)?.remove();
 
   const item = document.createElement('div');
@@ -73,16 +88,35 @@ function mountWandMenuItem(ctrl: ReaderController, i18n: I18nContext): boolean {
 
 function mountSettingsPanel(
   ctrl: ReaderController,
-  settings: ReturnType<typeof createSettingsStore>,
+  settings: SettingsStore,
   i18n: I18nContext,
 ): boolean {
-  if (settingsApp) return true;
   const hostEl =
     document.getElementById('extensions_settings2') ??
     document.getElementById('extensions_settings');
   if (!hostEl) return false;
 
+  if (
+    settingsApp &&
+    settingsMount &&
+    settingsMount.isConnected &&
+    settingsMount.parentElement === hostEl
+  ) {
+    return true;
+  }
+
+  if (settingsApp) {
+    try {
+      settingsApp.unmount();
+    } catch {
+      // Ignore unmount errors on previously detached DOM nodes
+    }
+    settingsApp = null;
+  }
+  settingsMount?.remove();
+  settingsMount = null;
   document.getElementById(SETTINGS_ROOT_ID)?.remove();
+
   const mount = document.createElement('div');
   mount.id = SETTINGS_ROOT_ID;
   mount.className = 'extension_container';
@@ -98,80 +132,190 @@ function mountSettingsPanel(
   return true;
 }
 
-function observeUntilMounted(mountFn: () => boolean, timeoutMs = 15_000): MutationObserver | null {
-  if (mountFn()) return null;
-  const observer = new MutationObserver(() => {
-    if (mountFn()) {
-      observer.disconnect();
-    }
-  });
-  observer.observe(document.body, { childList: true, subtree: true });
-  setTimeout(() => observer.disconnect(), timeoutMs);
-  return observer;
+function needsHostRemount(): boolean {
+  const wandMissing = !wandItem || !wandItem.isConnected;
+  const settingsMissing = !settingsApp || !settingsMount || !settingsMount.isConnected;
+  return wandMissing || settingsMissing;
 }
 
-function dispose() {
-  wandObserver?.disconnect();
-  wandObserver = null;
-  settingsObserver?.disconnect();
-  settingsObserver = null;
+function ensureHostMounts(): void {
+  if (!mounted || !controller || !settingsStore || !i18nContext) return;
+  mountWandMenuItem(controller, i18nContext);
+  mountSettingsPanel(controller, settingsStore, i18nContext);
+}
+
+function startHostMountObserver(): void {
+  hostMountObserver?.disconnect();
+  hostMountObserver = null;
+  if (typeof MutationObserver === 'undefined' || !document.body) return;
+
+  const observer = new MutationObserver(() => {
+    // O(1) fast exit while both host entries are live and connected
+    if (!needsHostRemount()) {
+      return;
+    }
+    if (remountTimer !== null) return;
+    remountTimer = setTimeout(() => {
+      remountTimer = null;
+      ensureHostMounts();
+    }, REMOUNT_DEBOUNCE_MS);
+  });
+
+  observer.observe(document.body, { childList: true, subtree: true });
+  hostMountObserver = observer;
+}
+
+function detachLifecycleListeners(): void {
+  if (onPageHideListener) {
+    window.removeEventListener('pagehide', onPageHideListener);
+    onPageHideListener = null;
+  }
+  if (onPageShowListener) {
+    window.removeEventListener('pageshow', onPageShowListener);
+    onPageShowListener = null;
+  }
+}
+
+export function dispose(): void {
+  lifecycleEpoch += 1;
+  mounted = false;
+  bootstrapPromise = null;
+
+  detachLifecycleListeners();
+
+  if (remountTimer !== null) {
+    clearTimeout(remountTimer);
+    remountTimer = null;
+  }
+
+  hostMountObserver?.disconnect();
+  hostMountObserver = null;
 
   wandItem?.remove();
   wandItem = null;
 
-  settingsApp?.unmount();
-  settingsApp = null;
+  if (settingsApp) {
+    try {
+      settingsApp.unmount();
+    } catch {
+      // Ignore unmount errors
+    }
+    settingsApp = null;
+  }
   settingsMount?.remove();
   settingsMount = null;
 
-  floatingApp?.unmount();
-  floatingApp = null;
+  if (floatingApp) {
+    try {
+      floatingApp.unmount();
+    } catch {
+      // Ignore unmount errors
+    }
+    floatingApp = null;
+  }
   floatingMount?.remove();
   floatingMount = null;
 
   controller?.dispose();
   controller = null;
+
+  if (settingsStore) {
+    const toDispose = settingsStore;
+    settingsStore = null;
+    void toDispose.dispose();
+  }
+
+  i18nContext = null;
+
+  delete (window as unknown as Record<string, unknown>).__TT_PERSIST_READER__;
 }
 
-async function bootstrap() {
-  await waitForDocumentReady();
-  await waitForHostReady();
+export async function bootstrap(): Promise<void> {
+  if (mounted) return;
+  if (bootstrapPromise) return bootstrapPromise;
 
-  const host = createHostClient();
-  const settings = createSettingsStore(() => host.getExtensionStore());
-  await settings.load();
+  const epoch = lifecycleEpoch;
+  const run = async (): Promise<void> => {
+    try {
+      await waitForDocumentReady();
+      if (epoch !== lifecycleEpoch) return;
 
-  const i18n = createI18n();
-  const ctrl = createReaderController(host, settings);
-  controller = ctrl;
+      await waitForHostReady();
+      if (epoch !== lifecycleEpoch) return;
 
-  // Mount floating bubble + modal app
-  document.getElementById(FLOATING_ROOT_ID)?.remove();
-  const mount = document.createElement('div');
-  mount.id = FLOATING_ROOT_ID;
-  document.body.appendChild(mount);
-  floatingMount = mount;
+      const host = createHostClient();
+      const settings = createSettingsStore(() => host.getExtensionStore());
+      await settings.load();
+      if (epoch !== lifecycleEpoch) return;
 
-  floatingApp = createApp(App, {
-    controller: ctrl,
-    settings,
-    host,
-  });
-  floatingApp.provide(I18N_KEY, i18n);
-  floatingApp.mount(mount);
+      const i18n = createI18n();
+      const ctrl = createReaderController(host, settings);
 
-  // Mount magic wand menu entry (#extensionsMenu) & Extensions drawer settings card
-  wandObserver = observeUntilMounted(() => mountWandMenuItem(ctrl, i18n));
-  settingsObserver = observeUntilMounted(() => mountSettingsPanel(ctrl, settings, i18n));
+      controller = ctrl;
+      settingsStore = settings;
+      i18nContext = i18n;
 
-  // Read-only convenience handle for console debugging
-  (window as unknown as Record<string, unknown>).__TT_PERSIST_READER__ = {
-    open: () => ctrl.open(),
-    close: () => ctrl.close(),
-    toggle: () => ctrl.toggle(),
+      // Mount floating bubble + modal app
+      document.getElementById(FLOATING_ROOT_ID)?.remove();
+      const mount = document.createElement('div');
+      mount.id = FLOATING_ROOT_ID;
+      document.body.appendChild(mount);
+      floatingMount = mount;
+
+      floatingApp = createApp(App, {
+        controller: ctrl,
+        settings,
+        host,
+      });
+      floatingApp.provide(I18N_KEY, i18n);
+      floatingApp.mount(mount);
+
+      mounted = true;
+
+      // Mount magic wand menu entry (#extensionsMenu) & Extensions drawer settings card
+      ensureHostMounts();
+      startHostMountObserver();
+
+      // Read-only convenience handle for console debugging
+      (window as unknown as Record<string, unknown>).__TT_PERSIST_READER__ = {
+        open: () => ctrl.open(),
+        close: () => ctrl.close(),
+        toggle: () => ctrl.toggle(),
+      };
+
+      detachLifecycleListeners();
+      onPageHideListener = (e: PageTransitionEvent) => {
+        void settingsStore?.flush();
+        if (!e.persisted) {
+          dispose();
+        }
+      };
+      onPageShowListener = (e: PageTransitionEvent) => {
+        if (e.persisted) {
+          if (!mounted) {
+            void bootstrap();
+          } else {
+            ensureHostMounts();
+          }
+        }
+      };
+      window.addEventListener('pagehide', onPageHideListener);
+      window.addEventListener('pageshow', onPageShowListener);
+    } catch (err) {
+      console.error('[Persist Reader] Failed to initialize extension:', err);
+      if (epoch === lifecycleEpoch) {
+        dispose();
+      }
+    } finally {
+      if (bootstrapPromise === runPromise) {
+        bootstrapPromise = null;
+      }
+    }
   };
 
-  window.addEventListener('pagehide', dispose, { once: true });
+  const runPromise = run();
+  bootstrapPromise = runPromise;
+  return runPromise;
 }
 
 void bootstrap();

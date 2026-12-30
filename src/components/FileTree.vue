@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 import { useI18n } from '../i18n';
 import type { ReaderController } from '../state/reader-controller';
 import FileTreeNode from './FileTreeNode.vue';
@@ -11,19 +11,41 @@ const props = defineProps<{
 
 const { t } = useI18n();
 const manualInput = ref('');
-const manualError = ref(false);
+const manualError = ref<string | null>(null);
+
+const workspaceNotice = computed<string | null>(() => {
+  const avail = props.controller.workspaceAvailability?.value;
+  if (avail === 'unavailable') return t('files.workspaceUnavailable');
+  if (avail === 'suspected_slim') return t('files.workspaceSuspectedSlim');
+  return null;
+});
 
 async function submitManualPath() {
-  manualError.value = false;
+  manualError.value = null;
   const raw = manualInput.value.trim();
   if (!raw) return;
-  const normalized = raw.startsWith('persist/') ? raw : `persist/${raw.replace(/^\/+/, '')}`;
-  const ok = await props.controller.openManualPath(normalized);
-  if (!ok) {
-    manualError.value = true;
+
+  const res = await props.controller.openManualPath(raw);
+  if (res.kind === 'opened') {
+    manualInput.value = '';
     return;
   }
-  manualInput.value = '';
+  if (res.kind === 'cancelled') {
+    return;
+  }
+  if (res.kind === 'invalid') {
+    manualError.value = t('files.manualInvalid');
+    return;
+  }
+  if (res.kind === 'missing') {
+    props.controller.showToast(t('reader.fileNotFound', { path: raw }));
+  } else if (res.kind === 'directory') {
+    props.controller.showToast(t('reader.directoryError', { path: raw }));
+  } else if (res.kind === 'unavailable') {
+    props.controller.showToast(t('reader.fileUnavailable', { path: raw }));
+  } else if (res.kind === 'error') {
+    props.controller.showToast(t('reader.readError', { message: res.message }));
+  }
 }
 </script>
 
@@ -57,10 +79,17 @@ async function submitManualPath() {
 
       <template v-else>
         <div
+          v-if="workspaceNotice"
+          class="ttpr-inline-hint is-warning ttpr-workspace-notice"
+        >
+          {{ workspaceNotice }}
+        </div>
+
+        <div
           v-if="controller.currentManifest.value?.mayBeIncomplete && controller.viewMode.value !== 'diff'"
           class="ttpr-inline-hint"
         >
-          {{ t('files.prunedWarning') }}
+          {{ t('files.manifestIncomplete') }}
         </div>
 
         <div v-if="controller.fileTree.value.length > 0" class="ttpr-tree-root">
@@ -89,12 +118,13 @@ async function submitManualPath() {
           :placeholder="t('files.manualPlaceholder')"
           autocomplete="off"
           spellcheck="false"
+          @input="manualError = null"
         />
         <button type="submit" class="ttpr-chip-btn">
           {{ t('files.manualOpen') }}
         </button>
       </div>
-      <div v-if="manualError" class="ttpr-error-text">{{ t('files.manualInvalid') }}</div>
+      <div v-if="manualError" class="ttpr-error-text">{{ manualError }}</div>
     </form>
   </aside>
 </template>

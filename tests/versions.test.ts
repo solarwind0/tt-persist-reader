@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildStateIndex,
+  createVersionId,
+  versionContentKey,
   extractFloorFromMessage,
   extractFloorsFromMessages,
   findParentVersion,
@@ -36,7 +38,7 @@ function makeAssistantMsg(options: {
   }
 
   return {
-    name: 'Seraphina',
+    name: '测试角色',
     is_user: false,
     mes: options.mes ?? 'Reply text',
     swipe_id: options.swipeId ?? 0,
@@ -134,5 +136,36 @@ describe('versions extraction and chain resolution', () => {
     const floor = extractFloorFromMessage(msg, 8);
     expect(floor?.hasColdSwipes).toBe(true);
     expect(floor?.activeVersion?.runId).toBe('run_x');
+  });
+
+  it('prefers the committed top-level /fix while keeping swipe display metadata', () => {
+    const message = makeAssistantMsg({
+      swipeId: 1, swipes: ['old', 'preview'],
+      swipeAgents: { 1: { runId: 'old', stateId: 'before' } },
+      topAgent: { runId: 'fixed', stateId: 'after', base: 'parent', changes: 7 },
+    });
+    const info = message.swipe_info!;
+    if (!Array.isArray(info)) info['1']!.gen_finished = 123;
+    const version = extractFloorFromMessage(message, 2)!.activeVersion!;
+    expect(version).toMatchObject({ id: createVersionId(2, 1, 'fixed', 'after'), stateId: 'after',
+      baseStateId: 'parent', changeCount: 7, timestamp: 123, previewSnippet: 'preview' });
+    expect(version.id).not.toBe(createVersionId(2, 1, 'fixed', 'before'));
+    expect(versionContentKey(version)).toBe(versionContentKey(extractFloorFromMessage(message, 1)!.activeVersion!));
+  });
+
+  it('does not present a stale swipe for a pending top-level run as committed', () => {
+    const message = makeAssistantMsg({ swipeAgents: { 0: { runId: 'run', stateId: 'old' } },
+      topAgent: { runId: 'run', stateId: 'new', status: 'pending' } });
+    expect(extractFloorFromMessage(message, 0)?.activeVersion).toBeNull();
+  });
+
+  it('picks the nearest prior no-op, excluding future and self candidates', () => {
+    const floors = extractFloorsFromMessages(['first', 'second', 'third'].map(runId =>
+      makeAssistantMsg({ topAgent: { runId, stateId: 'shared', base: 'shared' } })), 0);
+    const index = buildStateIndex(floors);
+    expect(index.get('shared')).toHaveLength(3);
+    expect(findParentVersion(floors[0].activeVersion!, floors, index)?.runId).toBe('second');
+    expect(findParentVersion(floors[1].activeVersion!, floors, index)?.runId).toBe('first');
+    expect(findParentVersion(floors[2].activeVersion!, floors, index)).toBeNull();
   });
 });

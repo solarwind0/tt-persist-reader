@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import type { FileChangeKind, FileTreeNode } from '../core/manifest-replay';
+import type { ComparisonKind } from '../contracts';
+import type { FileTreeNode } from '../core/manifest-replay';
 import { isMarkdownPath } from '../core/markdown';
 import { useI18n } from '../i18n';
 import Icon from './Icon.vue';
@@ -18,14 +19,17 @@ const emit = defineEmits<{
 const { t } = useI18n();
 const open = ref(true);
 
+const diffKind = computed<ComparisonKind | undefined>(() => props.node.diffKind);
+
 const fileIconName = computed(() =>
   isMarkdownPath(props.node.name) ? 'file-text' : 'file-code',
 );
 
-function badgeLabel(kind?: FileChangeKind): string {
+function badgeLabel(kind?: ComparisonKind): string {
   if (kind === 'added') return t('files.badgeAdded');
   if (kind === 'modified') return t('files.badgeModified');
   if (kind === 'deleted') return t('files.badgeDeleted');
+  if (kind === 'unknown') return t('files.badgeUnknown');
   return '';
 }
 
@@ -47,7 +51,7 @@ function onClick() {
         'is-dir': node.kind === 'directory',
         'is-file': node.kind === 'file',
         'is-selected': node.kind === 'file' && node.path === selectedPath,
-        'is-deleted': node.diffKind === 'deleted',
+        'is-deleted': diffKind === 'deleted',
       }"
       :style="{ paddingLeft: `${8 + depth * 15}px` }"
       :title="node.path"
@@ -73,11 +77,12 @@ function onClick() {
         {{ node.changedDescendants }}
       </span>
       <span
-        v-else-if="node.kind === 'file' && node.diffKind && node.diffKind !== 'unchanged'"
+        v-else-if="node.kind === 'file' && diffKind && diffKind !== 'unchanged'"
         class="ttpr-file-badge"
-        :class="`is-${node.diffKind}`"
+        :class="`is-${diffKind}`"
+        :title="diffKind === 'unknown' ? t('diff.unknownPresence') : undefined"
       >
-        {{ badgeLabel(node.diffKind) }}
+        {{ badgeLabel(diffKind) }}
       </span>
     </button>
 

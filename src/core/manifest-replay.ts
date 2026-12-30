@@ -1,9 +1,16 @@
-import type { AgentRunEvent, ReadWorkspaceFileResult } from '../host/types';
-import type { FloorEntry, SwipeVersion } from './versions';
-import { buildStateIndex } from './versions';
+import type { ComparisonKind, FileChangeKind, FilePresence, ManifestIssue, ManifestSource } from '../contracts';
+import type { AgentRunEvent, HostClient } from '../host/types';
+import { normalizePersistPath } from './persist-path';
+import {
+  applyPersistChanges, findPersistCommit, parsePersistSnapshot, parsePersistentChanges,
+  type PersistCommit, type PersistentChange, type PersistSnapshot, type PersistTree,
+} from './persist-snapshot';
+import { buildStateIndex, findParentVersion, type FloorEntry, type SwipeVersion } from './versions';
 
-export type FileChangeKind = 'added' | 'modified' | 'deleted' | 'unchanged';
-export type FileDiscoverySource = 'replay' | 'list_files' | 'events' | 'fallback' | 'manual';
+export type { ComparisonKind, FileChangeKind, FilePresence, ManifestIssue, ManifestSource } from '../contracts';
+export { normalizePersistPath, normalizePersistDirPath, normalizeManualPersistInput } from './persist-path';
+
+export type FileDiscoverySource = 'replay' | 'snapshot' | 'events' | 'manual';
 
 export interface PersistFileEntry {
   path: string;
@@ -19,6 +26,10 @@ export interface PersistManifest {
   versionId: string;
   runId: string;
   stateId: string;
+  baseStateId: string | null;
+  source: ManifestSource;
+  issues: readonly ManifestIssue[];
+  stateMismatch?: boolean;
   files: PersistFileEntry[];
   byPath: Map<string, PersistFileEntry>;
   sourcesUsed: FileDiscoverySource[];
@@ -31,24 +42,18 @@ export interface FileTreeNode {
   kind: 'directory' | 'file';
   children: FileTreeNode[];
   entry?: PersistFileEntry;
-  diffKind?: FileChangeKind;
+  diffKind?: ComparisonKind;
   changedDescendants: number;
 }
 
 export interface ManifestDiscoveryDeps {
-  getRunEvents: (runId: string) => Promise<AgentRunEvent[]>;
-  readWorkspaceFile: (runId: string, path: string) => Promise<ReadWorkspaceFileResult | null>;
+  getRunEvents?: (runId: string) => Promise<AgentRunEvent[]>;
+  readRunEvents?: HostClient['readRunEvents'];
+  readWorkspaceFile: HostClient['readWorkspaceFile'];
+  getCachedManifest?: (versionId: string) => PersistManifest | undefined;
+  readSnapshot?: (runId: string) => Promise<PersistSnapshot | null>;
 }
 
-interface ParsedPersistentChange {
-  kind: 'added' | 'modified' | 'deleted' | 'directory_added' | 'directory_deleted';
-  path: string;
-  sha256?: string;
-  bytes?: number;
-}
-
-const CONVENTION_FALLBACK_PATHS = ['persist/index.md', 'persist/state.md'];
-const MAX_CHAIN_HOPS = 32;
 const FILE_LEVEL_RESOURCE_TOOLS = new Set([
   'workspace.read_file',
   'builtin:workspace.read_file',
@@ -60,21 +65,6 @@ const FILE_LEVEL_RESOURCE_TOOLS = new Set([
   'builtin:workspace.commit',
 ]);
 
-function normalizePersistDirPath(raw: string): string | null {
-  if (typeof raw !== 'string') return null;
-  let cleaned = raw.trim().replaceAll('\\', '/');
-  while (cleaned.startsWith('./')) cleaned = cleaned.slice(2);
-  while (cleaned.startsWith('/')) cleaned = cleaned.slice(1);
-  cleaned = cleaned.replace(/\/+/g, '/').replace(/\/+$/, '');
-  if (!cleaned || /[\u0000-\u001f]/.test(cleaned)) return null;
-  const segments = cleaned.split('/');
-  if (segments.length < 2 || segments[0] !== 'persist') return null;
-  for (const seg of segments) {
-    if (!seg || seg === '.' || seg === '..') return null;
-  }
-  return cleaned;
-}
-
 function collectParentDirectories(filePath: string, target: Set<string>): void {
   let idx = filePath.lastIndexOf('/');
   while (idx > 'persist'.length) {
@@ -83,202 +73,97 @@ function collectParentDirectories(filePath: string, target: Set<string>): void {
   }
 }
 
-export function normalizePersistPath(raw: string): string | null {
-  if (typeof raw !== 'string') return null;
-  let cleaned = raw.trim().replaceAll('\\', '/');
-  while (cleaned.startsWith('./')) {
-    cleaned = cleaned.slice(2);
-  }
-  while (cleaned.startsWith('/')) {
-    cleaned = cleaned.slice(1);
-  }
-  cleaned = cleaned.replace(/\/+/g, '/');
-  if (!cleaned || cleaned.endsWith('/')) return null;
-
-  // Reject control chars or traversal segments
-  if (/[\u0000-\u001f]/.test(cleaned)) return null;
-  const segments = cleaned.split('/');
-  if (segments.length < 2 || segments[0] !== 'persist') return null;
-  for (const seg of segments) {
-    if (!seg || seg === '.' || seg === '..') return null;
-  }
-  return cleaned;
+export function extractCommittedChangesFromEvents(events: readonly AgentRunEvent[]): PersistentChange[] | null {
+  const committed = events.filter(event => event.type === 'persistent_changes_committed');
+  const latest = committed.sort((a, b) => b.seq - a.seq)[0];
+  return parsePersistentChanges(latest?.payload?.changes);
 }
 
-function normalizeChangeKind(rawKind: unknown): ParsedPersistentChange['kind'] | null {
-  if (typeof rawKind !== 'string') return null;
-  const k = rawKind.trim().toLowerCase().replaceAll('-', '_');
-  if (k === 'added' || k === 'add' || k === 'created') return 'added';
-  if (k === 'modified' || k === 'modify' || k === 'updated') return 'modified';
-  if (k === 'deleted' || k === 'delete' || k === 'removed') return 'deleted';
-  if (k === 'directory_added' || k === 'directoryadded') return 'directory_added';
-  if (k === 'directory_deleted' || k === 'directorydeleted') return 'directory_deleted';
-  return null;
-}
-
-export function extractCommittedChangesFromEvents(events: AgentRunEvent[]): ParsedPersistentChange[] | null {
-  let latest: ParsedPersistentChange[] | null = null;
-  for (const evt of events) {
-    if (evt.type !== 'persistent_changes_committed' && evt.type !== 'persistent_state_metadata_update_requested') {
-      continue;
-    }
-    const rawChanges = evt.payload?.changes;
-    if (!Array.isArray(rawChanges)) continue;
-
-    const parsed: ParsedPersistentChange[] = [];
-    for (const item of rawChanges) {
-      if (!item || typeof item !== 'object') continue;
-      const rec = item as Record<string, unknown>;
-      const kind = normalizeChangeKind(rec.kind ?? rec.type);
-      const path = normalizePersistPath(String(rec.path ?? ''));
-      if (!kind || !path) continue;
-      parsed.push({
-        kind,
-        path,
-        sha256: typeof rec.sha256 === 'string' ? rec.sha256 : undefined,
-        bytes: typeof rec.bytes === 'number' ? rec.bytes : undefined,
-      });
-    }
-    // Prefer persistent_changes_committed when present
-    if (evt.type === 'persistent_changes_committed' || latest === null) {
-      latest = parsed;
+function fileHints(events: AgentRunEvent[]): PersistentChange[] {
+  const paths = new Set<string>();
+  for (const { payload, type } of events) {
+    if (!payload) continue;
+    if (type === 'workspace_file_written' || type === 'workspace_patch_applied') {
+      const path = normalizePersistPath(String(payload.path ?? ''));
+      if (path) paths.add(path);
+    } else if (type === 'tool_call_completed' && FILE_LEVEL_RESOURCE_TOOLS.has(String(payload.name ?? payload.toolId)) &&
+        Array.isArray(payload.resourceRefs)) {
+      for (const ref of payload.resourceRefs) {
+        const path = normalizePersistPath(ref);
+        if (path) paths.add(path);
+      }
     }
   }
-  return latest;
+  const dirs = new Set<string>();
+  for (const path of paths) collectParentDirectories(path, dirs);
+  return [...paths].filter(path => !dirs.has(path)).map(path => ({ kind: 'added', path }));
 }
 
-interface EventScanResult {
-  listFilesResultPaths: string[];
-  writtenFiles: Map<string, { sha256?: string }>;
-  committedChanges: ParsedPersistentChange[] | null;
+interface ReplayStep {
+  commit: PersistCommit | null;
+  changes: PersistentChange[];
+  mismatch: boolean;
 }
 
-function scanRunEvents(events: AgentRunEvent[]): EventScanResult {
-  const listFilesCallIds = new Set<string>();
-  const listFilesResultPaths = new Set<string>();
-  const writtenFiles = new Map<string, { sha256?: string }>();
-
-  for (const evt of events) {
-    const p = evt.payload ?? {};
-    if (evt.type === 'tool_call_requested') {
-      const name = String(p.name ?? p.toolId ?? '');
-      if (name === 'workspace.list_files' || name === 'builtin:workspace.list_files') {
-        if (typeof p.callId === 'string' && p.callId) {
-          listFilesCallIds.add(p.callId);
+async function readStep(version: SwipeVersion, deps: ManifestDiscoveryDeps, issues: Set<ManifestIssue>): Promise<ReplayStep> {
+  const events: AgentRunEvent[] = [];
+  const { runId, stateId } = version;
+  try {
+    if (deps.readRunEvents) {
+      let beforeSeq = Number.MAX_SAFE_INTEGER;
+      for (let page = 0; page < 4; page++) {
+        const batch = await deps.readRunEvents({ runId, beforeSeq, limit: 500 });
+        events.push(...batch.events);
+        if (findPersistCommit(batch.events, stateId).target || batch.events.length < 500) break;
+        if (batch.minSeq === null || batch.minSeq >= beforeSeq || page === 3) {
+          issues.add('history_truncated');
+          break;
         }
+        beforeSeq = batch.minSeq;
       }
-    } else if (evt.type === 'tool_result_stored') {
-      const callId = typeof p.callId === 'string' ? p.callId : '';
-      const resultPath = typeof p.path === 'string' ? p.path : '';
-      if (callId && resultPath && listFilesCallIds.has(callId)) {
-        listFilesResultPaths.add(resultPath);
-      }
-    } else if (evt.type === 'workspace_file_written' || evt.type === 'workspace_patch_applied') {
-      const norm = normalizePersistPath(String(p.path ?? ''));
-      if (norm) {
-        writtenFiles.set(norm, {
-          sha256: typeof p.sha256 === 'string' ? p.sha256 : undefined,
-        });
-      }
-    } else if (evt.type === 'tool_call_completed') {
-      // Only trust resourceRefs from single-file tools; workspace.list_files includes directory paths without trailing slashes
-      const toolName = String(p.name ?? p.toolId ?? '');
-      if (!FILE_LEVEL_RESOURCE_TOOLS.has(toolName)) {
-        continue;
-      }
-      const refs = p.resourceRefs;
-      if (Array.isArray(refs)) {
-        for (const ref of refs) {
-          const norm = normalizePersistPath(String(ref ?? ''));
-          if (norm && !writtenFiles.has(norm)) {
-            writtenFiles.set(norm, {});
-          }
-        }
-      }
+    } else if (deps.getRunEvents) {
+      events.push(...await deps.getRunEvents(runId));
+    }
+  } catch {
+    issues.add('missing_events');
+  }
+  const { target, latest } = findPersistCommit(events, stateId);
+  const committed = events.filter(event => event.type === 'persistent_changes_committed').sort((a, b) => b.seq - a.seq);
+  const newest = committed[0];
+  const newestState = newest?.payload?.stateId ?? latest?.stateId;
+  const mismatch = typeof newestState === 'string' && newestState !== stateId;
+  let commit = target;
+  const matching = committed.find(event => event.payload?.stateId === stateId);
+  if (matching && matching.seq !== target?.seq) {
+    // A malformed later update supersedes an older commit for the same state.
+    commit = null;
+    issues.add('invalid_commit');
+  } else if (commit && matching?.payload?.baseStateId === undefined) {
+    issues.add('legacy_metadata');
+    commit.baseStateId = version.baseStateId;
+  } else if (!commit && newest && !latest && newest.payload?.stateId === undefined) {
+    const changes = parsePersistentChanges(newest.payload?.changes);
+    if (changes) {
+      issues.add('legacy_metadata');
+      commit = { seq: newest.seq, stateId, baseStateId: version.baseStateId, changes };
     }
   }
-
-  return {
-    listFilesResultPaths: [...listFilesResultPaths],
-    writtenFiles,
-    committedChanges: extractCommittedChangesFromEvents(events),
-  };
+  if (!commit && !mismatch) issues.add(newest ? 'invalid_commit' : 'missing_events');
+  return { commit, mismatch, changes: commit?.changes ?? (mismatch ? [] : fileHints(events)) };
 }
 
-interface ParsedListFilesSnapshot {
-  files: string[];
-  directories: string[];
-}
-
-async function parseListFilesResults(
-  runId: string,
-  resultPaths: string[],
-  readWorkspaceFile: ManifestDiscoveryDeps['readWorkspaceFile'],
-): Promise<ParsedListFilesSnapshot> {
-  const discoveredFiles = new Set<string>();
-  const discoveredDirs = new Set<string>();
-
-  for (const resultPath of resultPaths) {
-    const file = await readWorkspaceFile(runId, resultPath).catch(() => null);
-    if (!file?.text) continue;
-    try {
-      const parsed = JSON.parse(file.text) as {
-        content?: string;
-        structured?: { entries?: Array<{ kind?: string; type?: string; path?: string }> };
-      };
-      const entries = parsed?.structured?.entries;
-      if (Array.isArray(entries) && entries.length > 0) {
-        for (const entry of entries) {
-          const rawKind = String(entry?.kind ?? entry?.type ?? '').toLowerCase();
-          const rawPath = String(entry?.path ?? '');
-          if (rawKind === 'directory' || rawKind === 'dir' || rawPath.trim().endsWith('/')) {
-            const dirNorm = normalizePersistDirPath(rawPath);
-            if (dirNorm) discoveredDirs.add(dirNorm);
-            continue;
-          }
-          if (rawKind && rawKind !== 'file') continue;
-          const norm = normalizePersistPath(rawPath);
-          if (norm) discoveredFiles.add(norm);
-        }
-      } else if (typeof parsed?.content === 'string') {
-        for (const line of parsed.content.split(/\r?\n/)) {
-          const trimmed = line.trim();
-          if (!trimmed) continue;
-          if (trimmed.endsWith('/')) {
-            const dirNorm = normalizePersistDirPath(trimmed);
-            if (dirNorm) discoveredDirs.add(dirNorm);
-            continue;
-          }
-          const norm = normalizePersistPath(trimmed);
-          if (norm) discoveredFiles.add(norm);
-        }
-      }
-    } catch {
-      // Ignore malformed tool result JSON
-    }
-  }
-
-  for (const dir of discoveredDirs) {
-    discoveredFiles.delete(dir);
-  }
-  return {
-    files: [...discoveredFiles],
-    directories: [...discoveredDirs],
-  };
+async function readSnapshot(runId: string, deps: ManifestDiscoveryDeps): Promise<PersistSnapshot | null> {
+  if (deps.readSnapshot) return deps.readSnapshot(runId);
+  const file = await deps.readWorkspaceFile(runId, 'input/persist_snapshot.json');
+  if (!file) return null;
+  const result = parsePersistSnapshot(file.text);
+  return result.ok ? result.snapshot : null;
 }
 
 function basename(path: string): string {
-  const idx = path.lastIndexOf('/');
-  return idx >= 0 ? path.slice(idx + 1) : path;
+  return path.slice(path.lastIndexOf('/') + 1);
 }
 
-/**
- * 4-layer persist/ manifest discovery:
- * 1) Replay persistent_changes_committed along the persistBaseStateId ancestor chain
- * 2) Merge workspace.list_files tool results (also acts as anchor when older ancestors are unloaded/pruned)
- * 3) Merge workspace_file_written / workspace_patch_applied persist/ paths
- * 4) Only if Layers 1-3 discovered zero files, probe convention entrypoints (persist/index.md, persist/state.md)
- */
 export async function discoverPersistManifest(
   target: SwipeVersion,
   floors: FloorEntry[],
@@ -286,260 +171,154 @@ export async function discoverPersistManifest(
   manualPaths: readonly string[] = [],
 ): Promise<PersistManifest> {
   const stateIndex = buildStateIndex(floors);
-  const sourcesUsed = new Set<FileDiscoverySource>();
-  let mayBeIncomplete = false;
-
-  // Walk ancestor chain from target backward through loaded versions (all events are LRU-cached).
-  // Do NOT break early on partial list_files (e.g. list_files called only on persist/characters).
-  const chain: Array<{ version: SwipeVersion; scan: EventScanResult; listSnapshot: ParsedListFilesSnapshot }> = [];
-  const visitedStateIds = new Set<string>();
-  let cursor: SwipeVersion | undefined = target;
-  let reachedRoot = false;
-
-  for (let hop = 0; hop < MAX_CHAIN_HOPS && cursor; hop++) {
-    if (visitedStateIds.has(cursor.stateId)) break;
-    visitedStateIds.add(cursor.stateId);
-
-    let events: AgentRunEvent[] = [];
-    try {
-      events = await deps.getRunEvents(cursor.runId);
-    } catch {
-      mayBeIncomplete = true;
-    }
-
-    if (events.length === 0) {
-      mayBeIncomplete = true;
-    }
-
-    const scan = scanRunEvents(events);
-    let listSnapshot: ParsedListFilesSnapshot = { files: [], directories: [] };
-    if (scan.listFilesResultPaths.length > 0) {
-      listSnapshot = await parseListFilesResults(cursor.runId, scan.listFilesResultPaths, deps.readWorkspaceFile);
-    }
-
-    chain.push({ version: cursor, scan, listSnapshot });
-
-    if (!cursor.baseStateId) {
-      reachedRoot = true;
+  const visited = new Set<string>();
+  const issues = new Set<ManifestIssue>();
+  const steps: ReplayStep[] = [];
+  let base: PersistTree = { files: new Map(), directories: new Set() };
+  let cursor = target;
+  let anchored = false;
+  while (true) {
+    if (visited.has(cursor.id)) {
+      issues.add('cycle');
       break;
     }
-
-    const parent = stateIndex.get(cursor.baseStateId);
-    if (!parent || parent.id === cursor.id) {
-      mayBeIncomplete = true;
+    visited.add(cursor.id);
+    if (cursor !== target) {
+      const cached = deps.getCachedManifest?.(cursor.id);
+      if (cached && !cached.mayBeIncomplete && cached.stateId === cursor.stateId) {
+        for (const entry of cached.files) {
+          if (!entry.deletedInTarget && entry.source !== 'manual') base.files.set(entry.path, entry);
+        }
+        anchored = true;
+        break;
+      }
+    }
+    const step = await readStep(cursor, deps, issues);
+    steps.push(step);
+    const baseStateId = step.commit ? step.commit.baseStateId : cursor.baseStateId;
+    if (baseStateId === null) {
+      anchored = true;
+      break;
+    }
+    const parent = findParentVersion({ ...cursor, baseStateId }, floors, stateIndex);
+    if (!parent) {
+      const cyclic = baseStateId !== cursor.stateId && stateIndex.get(baseStateId)?.some(candidate => visited.has(candidate.id));
+      issues.add(cyclic ? 'cycle' : 'missing_ancestor');
       break;
     }
     cursor = parent;
   }
 
-  if (!reachedRoot) {
-    mayBeIncomplete = true;
+  const current = steps[0];
+  if (current.mismatch) issues.add('state_mismatch');
+  let source: ManifestSource = anchored && steps.every(step => step.commit) ? 'replay' : 'partial';
+  if (issues.has('missing_ancestor') && current.commit) {
+    const snapshot = await readSnapshot(target.runId, deps).catch(() => null);
+    if (snapshot && snapshot.baseStateId === current.commit.baseStateId) {
+      base = { files: new Map(snapshot.files.map(file => [file.path, file])), directories: new Set(snapshot.directories) };
+      source = 'snapshot';
+    }
   }
-
-  // Replay chronologically from oldest ancestor in `chain` -> target (index 0)
-  const liveFiles = new Map<string, { sha256?: string; bytes?: number; source: FileDiscoverySource }>();
-  const targetChangeKinds = new Map<string, FileChangeKind>();
-  const deletedInTarget = new Map<string, { source: FileDiscoverySource }>();
-  const knownDirectories = new Set<string>();
-
-  for (let i = chain.length - 1; i >= 0; i--) {
-    const step = chain[i];
-    const isTarget = i === 0;
-
-    for (const d of step.listSnapshot.directories) {
-      knownDirectories.add(d);
-    }
-
-    // Seed from list_files at this step (snapshot during this run)
-    if (step.listSnapshot.files.length > 0) {
-      sourcesUsed.add('list_files');
-      for (const p of step.listSnapshot.files) {
-        if (!liveFiles.has(p)) {
-          liveFiles.set(p, { source: 'list_files' });
-        }
-        collectParentDirectories(p, knownDirectories);
-      }
-    }
-
-    // Merge written/patched events at this step
-    if (step.scan.writtenFiles.size > 0) {
-      sourcesUsed.add('events');
-      for (const [p, meta] of step.scan.writtenFiles.entries()) {
-        const prev = liveFiles.get(p);
-        liveFiles.set(p, {
-          sha256: meta.sha256 ?? prev?.sha256,
-          bytes: prev?.bytes,
-          source: prev?.source ?? 'events',
-        });
-        collectParentDirectories(p, knownDirectories);
-      }
-    }
-
-    // Apply authoritative persistent_changes_committed diff for this step
-    if (step.scan.committedChanges) {
-      sourcesUsed.add('replay');
-      for (const ch of step.scan.committedChanges) {
-        if (ch.kind === 'directory_added' || ch.kind === 'directory_deleted') {
-          knownDirectories.add(ch.path);
-          continue;
-        }
-        collectParentDirectories(ch.path, knownDirectories);
-        if (ch.kind === 'deleted') {
-          liveFiles.delete(ch.path);
-          if (isTarget) {
-            targetChangeKinds.set(ch.path, 'deleted');
-            deletedInTarget.set(ch.path, { source: 'replay' });
-          }
-        } else if (ch.kind === 'added' || ch.kind === 'modified') {
-          liveFiles.set(ch.path, {
-            sha256: ch.sha256,
-            bytes: ch.bytes,
-            source: 'replay',
-          });
-          if (isTarget) {
-            targetChangeKinds.set(ch.path, ch.kind);
-            deletedInTarget.delete(ch.path);
-          }
-        }
+  const hints = new Set<string>();
+  const changes: PersistentChange[] = [];
+  if (source !== 'snapshot') {
+    for (let i = steps.length - 1; i >= 0; i--) {
+      const step = steps[i];
+      for (const change of step.changes) {
+        if (step.commit) hints.delete(change.path);
+        else hints.add(change.path);
+        changes.push(change);
       }
     }
   }
-
-  // Layer 4: True last-resort fallback probes ONLY when Layers 1-3 discovered zero files.
-  // Never speculatively probe guessed paths when files are already known, because missing-file
-  // Tauri invoke errors trigger TauriTavern's global backend-error toast notifications.
-  if (liveFiles.size === 0) {
-    for (const probePath of CONVENTION_FALLBACK_PATHS) {
-      if (deletedInTarget.has(probePath)) continue;
-      const probed = await deps.readWorkspaceFile(target.runId, probePath).catch(() => null);
-      if (probed) {
-        sourcesUsed.add('fallback');
-        liveFiles.set(probePath, {
-          sha256: probed.sha256,
-          bytes: probed.text.length,
-          source: 'fallback',
-        });
-        collectParentDirectories(probePath, knownDirectories);
-      }
+  const live = applyPersistChanges(base, source === 'snapshot' ? current.changes : changes);
+  const kinds = new Map<string, FileChangeKind>();
+  if (current.commit) {
+    for (const { path, kind } of current.changes) {
+      if (kind === 'added' || kind === 'modified' || kind === 'deleted') kinds.set(path, kind);
     }
   }
-
-  // Include any user-entered manual paths
-  for (const rawManual of manualPaths) {
-    const norm = normalizePersistPath(rawManual);
-    if (!norm || liveFiles.has(norm) || deletedInTarget.has(norm) || knownDirectories.has(norm)) continue;
-    sourcesUsed.add('manual');
-    liveFiles.set(norm, { source: 'manual' });
-    collectParentDirectories(norm, knownDirectories);
+  const files: PersistFileEntry[] = [];
+  for (const [path, { sha256, bytes }] of live.files) {
+    const origin = source === 'snapshot' && !kinds.has(path) ? 'snapshot' : 'replay';
+    files.push({ path, name: basename(path), sha256, bytes, deletedInTarget: false,
+      changeKind: kinds.get(path) ?? 'unchanged', source: hints.has(path) ? 'events' : origin });
   }
-
-  // Final safety pass: strip any known directory path from file maps so directories are NEVER treated as files
-  for (const dirPath of knownDirectories) {
-    liveFiles.delete(dirPath);
-    deletedInTarget.delete(dirPath);
+  for (const [path, kind] of kinds) {
+    if (kind !== 'deleted' || live.files.has(path) || live.directories.has(path)) continue;
+    const parents = new Set<string>();
+    collectParentDirectories(path, parents);
+    if ([...parents].some(parent => live.files.has(parent))) continue;
+    files.push({ path, name: basename(path), changeKind: kind, deletedInTarget: true, source: 'replay' });
   }
-
-  const entries: PersistFileEntry[] = [];
-  for (const [path, meta] of liveFiles.entries()) {
-    entries.push({
-      path,
-      name: basename(path),
-      changeKind: targetChangeKinds.get(path) ?? 'unchanged',
-      sha256: meta.sha256,
-      bytes: meta.bytes,
-      deletedInTarget: false,
-      source: meta.source,
-    });
+  for (const raw of new Set(manualPaths)) {
+    const path = normalizePersistPath(raw);
+    if (!path || live.directories.has(path)) continue;
+    const existing = files.find(file => file.path === path);
+    if (existing?.source === 'events') existing.source = 'manual';
+    if (existing) continue;
+    files.push({ path, name: basename(path), changeKind: 'unchanged', deletedInTarget: false, source: 'manual' });
   }
-
-  for (const [path, meta] of deletedInTarget.entries()) {
-    if (liveFiles.has(path)) continue;
-    entries.push({
-      path,
-      name: basename(path),
-      changeKind: 'deleted',
-      deletedInTarget: true,
-      source: meta.source,
-    });
-  }
-
-  entries.sort((a, b) => a.path.localeCompare(b.path));
-  const byPath = new Map(entries.map((e) => [e.path, e]));
-
+  files.sort((a, b) => a.path.localeCompare(b.path));
+  const sources = new Set(files.map(file => file.source));
+  if (current.commit) sources.add('replay');
+  if (source === 'snapshot') sources.add('snapshot');
   return {
-    versionId: target.id,
-    runId: target.runId,
-    stateId: target.stateId,
-    files: entries,
-    byPath,
-    sourcesUsed: [...sourcesUsed],
-    mayBeIncomplete,
+    versionId: target.id, runId: target.runId, stateId: target.stateId,
+    baseStateId: current.commit ? current.commit.baseStateId : target.baseStateId,
+    source, issues: [...issues], stateMismatch: current.mismatch, mayBeIncomplete: source === 'partial',
+    files, byPath: new Map(files.map(file => [file.path, file])), sourcesUsed: [...sources],
   };
 }
 
 export interface CrossVersionFileStatus {
   path: string;
   name: string;
-  status: FileChangeKind;
+  status: ComparisonKind;
   inBase: boolean;
   inTarget: boolean;
+  basePresence: FilePresence;
+  targetPresence: FilePresence;
 }
 
-/**
- * Compute per-file diff badges between an arbitrary base manifest and target manifest.
- */
+export function filePresence(manifest: PersistManifest, path: string): FilePresence {
+  const entry = manifest.byPath.get(path);
+  if (entry?.deletedInTarget) return 'absent';
+  if (entry?.source === 'events') return 'unknown';
+  if (entry) return 'present';
+  return manifest.mayBeIncomplete ? 'unknown' : 'absent';
+}
+
 export function computeCrossVersionFileStatuses(
   base: PersistManifest,
   target: PersistManifest,
   verifiedHashes?: ReadonlyMap<string, { baseSha?: string | null; targetSha?: string | null }>,
 ): CrossVersionFileStatus[] {
-  const allPaths = new Set<string>();
-  for (const f of base.files) {
-    if (!f.deletedInTarget) allPaths.add(f.path);
+  const paths = new Set<string>();
+  for (const file of [...base.files, ...target.files]) {
+    if (!file.deletedInTarget) paths.add(file.path);
   }
-  for (const f of target.files) {
-    if (!f.deletedInTarget) allPaths.add(f.path);
-  }
-
-  const result: CrossVersionFileStatus[] = [];
-  for (const path of [...allPaths].sort((a, b) => a.localeCompare(b))) {
-    const baseEntry = base.byPath.get(path);
-    const targetEntry = target.byPath.get(path);
-    const inBase = Boolean(baseEntry && !baseEntry.deletedInTarget);
-    const inTarget = Boolean(targetEntry && !targetEntry.deletedInTarget);
-
-    let status: FileChangeKind = 'unchanged';
-    if (!inBase && inTarget) {
-      status = 'added';
-    } else if (inBase && !inTarget) {
-      status = 'deleted';
-    } else if (inBase && inTarget) {
-      const verified = verifiedHashes?.get(path);
-      const bSha = verified?.baseSha ?? baseEntry?.sha256;
-      const tSha = verified?.targetSha ?? targetEntry?.sha256;
-      if (bSha && tSha) {
-        status = bSha === tSha ? 'unchanged' : 'modified';
-      } else if (targetEntry?.changeKind === 'modified' || targetEntry?.changeKind === 'added') {
-        status = 'modified';
-      } else {
-        status = 'unchanged';
-      }
+  return [...paths].sort((a, b) => a.localeCompare(b)).map(path => {
+    const verified = verifiedHashes?.get(path);
+    const basePresence = filePresence(base, path);
+    const targetPresence = filePresence(target, path);
+    const inBase = basePresence === 'present';
+    const inTarget = targetPresence === 'present';
+    let status: ComparisonKind = 'unknown';
+    if (basePresence === 'absent' && inTarget) status = 'added';
+    if (targetPresence === 'absent' && inBase) status = 'deleted';
+    if (inBase && inTarget) {
+      const before = verified?.baseSha || base.byPath.get(path)?.sha256;
+      const after = verified?.targetSha || target.byPath.get(path)?.sha256;
+      if (before && after) status = before === after ? 'unchanged' : 'modified';
     }
-
-    result.push({
-      path,
-      name: basename(path),
-      status,
-      inBase,
-      inTarget,
-    });
-  }
-  return result;
+    return { path, name: basename(path), status, inBase, inTarget, basePresence, targetPresence };
+  });
 }
 
 export function buildFileTree(
   entries: PersistFileEntry[],
-  diffStatusByPath?: ReadonlyMap<string, FileChangeKind>,
+  diffStatusByPath?: ReadonlyMap<string, ComparisonKind>,
   onlyChanged = false,
 ): FileTreeNode[] {
   const rootChildren = new Map<string, FileTreeNode>();
@@ -551,7 +330,7 @@ export function buildFileTree(
 
   const filtered = entries.filter((entry) => {
     if (dirPrefixes.has(entry.path)) return false;
-    const effectiveKind = diffStatusByPath ? (diffStatusByPath.get(entry.path) ?? 'unchanged') : entry.changeKind;
+    const effectiveKind = diffStatusByPath ? (diffStatusByPath.get(entry.path) ?? 'unknown') : entry.changeKind;
     if (!onlyChanged) return true;
     return effectiveKind !== 'unchanged';
   });
@@ -585,7 +364,7 @@ export function buildFileTree(
       accumPath = `${accumPath}/${seg}`;
       const isLast = i === parts.length - 1;
       if (isLast) {
-        const diffKind = diffStatusByPath ? (diffStatusByPath.get(entry.path) ?? 'unchanged') : entry.changeKind;
+        const diffKind = diffStatusByPath ? (diffStatusByPath.get(entry.path) ?? 'unknown') : entry.changeKind;
         currentMap.set(seg, {
           path: entry.path,
           name: seg,

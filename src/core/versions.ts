@@ -26,6 +26,14 @@ export interface FloorEntry {
   previewSnippet: string;
 }
 
+export function versionContentKey(version: Pick<SwipeVersion, 'runId' | 'stateId'>): string {
+  return [version.runId, version.stateId].map(encodeURIComponent).join(':');
+}
+
+export function createVersionId(messageIndex: number, swipeIndex: number, runId: string, stateId: string): string {
+  return [messageIndex, swipeIndex, versionContentKey({ runId, stateId })].join(':');
+}
+
 function isCommittedAgentExtra(extra: AgentMessageExtra | undefined | null): extra is AgentMessageExtra & {
   runId: string;
   persistStateId: string;
@@ -99,14 +107,21 @@ export function extractFloorFromMessage(
       : 0;
   const characterName = typeof message.name === 'string' && message.name.trim() ? message.name.trim() : 'Assistant';
   const swipeEntries = extractSwipeInfoEntries(message);
-  const swipeMap = new Map<number, SwipeVersion>();
-
-  for (const [swipeIdx, info] of swipeEntries) {
-    const agent = info.extra?.tauritavern?.agent;
+  const infoByIndex = new Map(swipeEntries);
+  const topAgent = message.extra?.tauritavern?.agent;
+  if (!infoByIndex.has(activeSwipeIndex)) infoByIndex.set(activeSwipeIndex, {});
+  const swipes: SwipeVersion[] = [];
+  for (const [swipeIdx, info] of infoByIndex) {
+    const active = swipeIdx === activeSwipeIndex;
+    let agent = info.extra?.tauritavern?.agent;
+    if (active && topAgent) {
+      if (isCommittedAgentExtra(topAgent)) agent = topAgent;
+      else if (topAgent.runId === agent?.runId && topAgent.persistStateStatus) continue;
+    }
     if (!isCommittedAgentExtra(agent)) continue;
     const swipeText = Array.isArray(message.swipes) ? message.swipes[swipeIdx] : undefined;
-    swipeMap.set(swipeIdx, {
-      id: `${messageIndex}:${swipeIdx}:${agent.runId}`,
+    swipes.push({
+      id: createVersionId(messageIndex, swipeIdx, agent.runId, agent.persistStateId),
       messageIndex,
       swipeIndex: swipeIdx,
       isActiveSwipe: swipeIdx === activeSwipeIndex,
@@ -124,32 +139,8 @@ export function extractFloorFromMessage(
     });
   }
 
-  // Always check top-level m.extra for the currently selected swipe (covers single-swipe messages
-  // and messages where top-level extra is authoritative)
-  const topAgent = message.extra?.tauritavern?.agent;
-  if (isCommittedAgentExtra(topAgent) && !swipeMap.has(activeSwipeIndex)) {
-    swipeMap.set(activeSwipeIndex, {
-      id: `${messageIndex}:${activeSwipeIndex}:${topAgent.runId}`,
-      messageIndex,
-      swipeIndex: activeSwipeIndex,
-      isActiveSwipe: true,
-      runId: topAgent.runId,
-      stateId: topAgent.persistStateId,
-      baseStateId:
-        typeof topAgent.persistBaseStateId === 'string' && topAgent.persistBaseStateId.trim()
-          ? topAgent.persistBaseStateId.trim()
-          : null,
-      changeCount: typeof topAgent.persistChangeCount === 'number' ? topAgent.persistChangeCount : 0,
-      status: topAgent.persistStateStatus ?? 'committed',
-      characterName,
-      previewSnippet: makeSnippet(message.mes),
-      timestamp: message.send_date,
-    });
-  }
-
-  const swipes = [...swipeMap.values()].sort((a, b) => a.swipeIndex - b.swipeIndex);
-  const activeVersion =
-    swipes.find((s) => s.swipeIndex === activeSwipeIndex) ?? swipes[swipes.length - 1] ?? null;
+  swipes.sort((a, b) => a.swipeIndex - b.swipeIndex);
+  const activeVersion = swipes.find(swipe => swipe.isActiveSwipe) ?? null;
 
   return {
     messageIndex,
@@ -194,17 +185,14 @@ export function mergeFloorsDescending(existing: FloorEntry[], incoming: FloorEnt
   return [...byIndex.values()].sort((a, b) => b.messageIndex - a.messageIndex);
 }
 
-export function buildStateIndex(floors: FloorEntry[]): Map<string, SwipeVersion> {
-  const index = new Map<string, SwipeVersion>();
-  // Walk oldest-to-newest so active/newer canonical pointers win if a stateId was reused on a no-op turn;
-  // wait: actually for parent-chain replay we want the FIRST (earliest) run that created `stateId`!
-  // Let's keep the earliest run that committed `stateId` in `stateCreatorIndex`, and active version lookup cleanly.
+export function buildStateIndex(floors: readonly FloorEntry[]): Map<string, SwipeVersion[]> {
+  const index = new Map<string, SwipeVersion[]>();
   const chronological = [...floors].sort((a, b) => a.messageIndex - b.messageIndex);
   for (const floor of chronological) {
     for (const swipe of floor.swipes) {
-      if (!index.has(swipe.stateId)) {
-        index.set(swipe.stateId, swipe);
-      }
+      const candidates = index.get(swipe.stateId) ?? [];
+      candidates.push(swipe);
+      index.set(swipe.stateId, candidates);
     }
   }
   return index;
@@ -223,21 +211,16 @@ export function findVersionById(floors: FloorEntry[], versionId: string | null):
 export function findParentVersion(
   version: SwipeVersion,
   floors: FloorEntry[],
-  stateIndex?: Map<string, SwipeVersion>,
+  stateIndex = buildStateIndex(floors),
 ): SwipeVersion | null {
   if (!version.baseStateId) return null;
-  const idx = stateIndex ?? buildStateIndex(floors);
-  const exact = idx.get(version.baseStateId);
-  if (exact && exact.id !== version.id) {
-    return exact;
-  }
-  // Fallback: nearest earlier floor's activeVersion whose stateId matches baseStateId
-  for (const floor of floors) {
-    if (floor.messageIndex >= version.messageIndex) continue;
-    for (const swipe of floor.swipes) {
-      if (swipe.stateId === version.baseStateId) {
-        return swipe;
-      }
+  const candidates = stateIndex.get(version.baseStateId) ?? [];
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    const candidate = candidates[i];
+    if (candidate.id === version.id) continue;
+    if (candidate.messageIndex < version.messageIndex ||
+        (candidate.messageIndex === version.messageIndex && candidate.swipeIndex < version.swipeIndex)) {
+      return candidate;
     }
   }
   return null;

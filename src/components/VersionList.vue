@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { ref } from 'vue';
-import { shortId, type FloorEntry, type SwipeVersion } from '../core/versions';
+import { ref, watch } from 'vue';
+import { findParentVersion, shortId, type FloorEntry, type SwipeVersion } from '../core/versions';
 import { useI18n } from '../i18n';
 import type { ReaderController } from '../state/reader-controller';
 import Icon from './Icon.vue';
@@ -10,21 +10,35 @@ const props = defineProps<{
 }>();
 
 const { t } = useI18n();
-const expandedFloors = ref<Set<number>>(new Set());
+const expandedFloors = ref<Set<string>>(new Set());
+const loadingParentId = ref<string | null>(null);
 
-function isFloorExpanded(messageIndex: number): boolean {
-  return expandedFloors.value.has(messageIndex);
+function floorKey(floor: FloorEntry): string {
+  return floor.activeVersion?.runId ?? floor.swipes[0]?.runId ?? String(floor.messageIndex);
 }
 
-function toggleFloorSwipes(messageIndex: number): void {
+function isFloorExpanded(floor: FloorEntry): boolean {
+  return expandedFloors.value.has(floorKey(floor));
+}
+
+function toggleFloorSwipes(floor: FloorEntry): void {
+  const key = floorKey(floor);
   const next = new Set(expandedFloors.value);
-  if (next.has(messageIndex)) {
-    next.delete(messageIndex);
+  if (next.has(key)) {
+    next.delete(key);
   } else {
-    next.add(messageIndex);
+    next.add(key);
   }
   expandedFloors.value = next;
 }
+
+watch(
+  () => props.controller.chatEpoch?.value,
+  () => {
+    expandedFloors.value = new Set();
+    loadingParentId.value = null;
+  },
+);
 
 function isSelected(version: SwipeVersion | null): boolean {
   if (!version) return false;
@@ -44,12 +58,70 @@ function getCompareRole(version: SwipeVersion): 'base' | 'target' | null {
   return null;
 }
 
+function isParentLoaded(version: SwipeVersion): boolean {
+  return findParentVersion(version, props.controller.floors.value) !== null;
+}
+
 function onSelectVersion(version: SwipeVersion): void {
+  props.controller.mobileTab.value = props.controller.viewMode.value === 'diff' ? 'content' : 'files';
   void props.controller.selectVersion(version.id);
 }
 
-function onCompareParent(version: SwipeVersion): void {
-  void props.controller.compareWithParent(version.id);
+async function onCompareParent(version: SwipeVersion): Promise<void> {
+  if (loadingParentId.value === version.id) return;
+
+  if (isParentLoaded(version)) {
+    props.controller.mobileTab.value = 'content';
+    await props.controller.compareWithParent(version.id);
+    return;
+  }
+
+  if (typeof props.controller.loadParentVersion === 'function') {
+    loadingParentId.value = version.id;
+    try {
+      const res = await props.controller.loadParentVersion(version.id);
+      if (res.kind === 'found') {
+        props.controller.mobileTab.value = 'content';
+        await props.controller.compareWithParent(version.id);
+      } else if (res.kind === 'not_loaded') {
+        props.controller.showToast(t('versions.parentNotLoaded'));
+      } else if (res.kind === 'unavailable') {
+        props.controller.showToast(t('versions.parentUnavailable'));
+      } else if (res.kind === 'root') {
+        props.controller.showToast(t('versions.noParent'));
+      }
+    } finally {
+      if (loadingParentId.value === version.id) {
+        loadingParentId.value = null;
+      }
+    }
+    return;
+  }
+
+  props.controller.mobileTab.value = 'content';
+  await props.controller.compareWithParent(version.id);
+}
+
+async function onLoadSelectedParent(): Promise<void> {
+  const token = props.controller.selectedVersionId.value ?? '__selected__';
+  if (loadingParentId.value) return;
+  loadingParentId.value = token;
+  try {
+    const res = await props.controller.loadParentVersion();
+    if (res.kind === 'found') {
+      if (props.controller.viewMode.value === 'diff') {
+        await props.controller.compareWithParent();
+      }
+    } else if (res.kind === 'not_loaded') {
+      props.controller.showToast(t('versions.parentNotLoaded'));
+    } else if (res.kind === 'unavailable') {
+      props.controller.showToast(t('versions.parentUnavailable'));
+    }
+  } finally {
+    if (loadingParentId.value === token) {
+      loadingParentId.value = null;
+    }
+  }
 }
 
 function primaryVersion(floor: FloorEntry): SwipeVersion | null {
@@ -73,8 +145,29 @@ function primaryVersion(floor: FloorEntry): SwipeVersion | null {
       </div>
 
       <div
+        v-if="controller.selectedVersion.value && controller.parentResolution?.value.kind === 'not_loaded'"
+        class="ttpr-inline-hint ttpr-parent-hint"
+      >
+        <span>{{ t('versions.parentNotLoaded') }}</span>
+        <button
+          type="button"
+          class="ttpr-chip-btn ttpr-load-parent-btn"
+          :disabled="loadingParentId !== null || controller.loadingEarlier.value"
+          @click="onLoadSelectedParent"
+        >
+          {{ loadingParentId !== null ? t('versions.loadingEarlier') : t('versions.loadParent') }}
+        </button>
+      </div>
+      <div
+        v-else-if="controller.selectedVersion.value && controller.parentResolution?.value.kind === 'unavailable'"
+        class="ttpr-inline-hint is-warning ttpr-parent-hint"
+      >
+        {{ t('versions.parentUnavailable') }}
+      </div>
+
+      <div
         v-for="floor in controller.floors.value"
-        :key="floor.messageIndex"
+        :key="floorKey(floor)"
         class="ttpr-floor-group"
       >
         <div
@@ -88,7 +181,8 @@ function primaryVersion(floor: FloorEntry): SwipeVersion | null {
           role="button"
           tabindex="0"
           @click="onSelectVersion(primaryVersion(floor)!)"
-          @keydown.enter.prevent="onSelectVersion(primaryVersion(floor)!)"
+          @keydown.enter.self.prevent="onSelectVersion(primaryVersion(floor)!)"
+          @keydown.space.self.prevent="onSelectVersion(primaryVersion(floor)!)"
         >
           <div class="ttpr-version-top">
             <span class="ttpr-floor-label">
@@ -133,7 +227,9 @@ function primaryVersion(floor: FloorEntry): SwipeVersion | null {
               type="button"
               class="ttpr-compare-quick"
               :title="t('versions.compareParent')"
+              :disabled="loadingParentId === primaryVersion(floor)!.id"
               @click.stop="onCompareParent(primaryVersion(floor)!)"
+              @keydown.enter.stop
             >
               <Icon name="diff" :size="12" />
               <span>{{ t('reader.modeDiff') }}</span>
@@ -146,19 +242,19 @@ function primaryVersion(floor: FloorEntry): SwipeVersion | null {
           <button
             type="button"
             class="ttpr-swipe-toggle"
-            @click="toggleFloorSwipes(floor.messageIndex)"
+            @click="toggleFloorSwipes(floor)"
           >
-            <Icon :name="isFloorExpanded(floor.messageIndex) ? 'chevron-down' : 'chevron-right'" :size="12" />
+            <Icon :name="isFloorExpanded(floor) ? 'chevron-down' : 'chevron-right'" :size="12" />
             <span>
               {{
-                isFloorExpanded(floor.messageIndex)
+                isFloorExpanded(floor)
                   ? t('versions.hideSwipes')
                   : t('versions.moreSwipes', { n: floor.swipes.length })
               }}
             </span>
           </button>
 
-          <div v-if="isFloorExpanded(floor.messageIndex)" class="ttpr-swipe-list">
+          <div v-if="isFloorExpanded(floor)" class="ttpr-swipe-list">
             <div
               v-for="sw in floor.swipes"
               :key="sw.id"
@@ -171,7 +267,8 @@ function primaryVersion(floor: FloorEntry): SwipeVersion | null {
               role="button"
               tabindex="0"
               @click="onSelectVersion(sw)"
-              @keydown.enter.prevent="onSelectVersion(sw)"
+              @keydown.enter.self.prevent="onSelectVersion(sw)"
+              @keydown.space.self.prevent="onSelectVersion(sw)"
             >
               <div class="ttpr-swipe-row">
                 <span class="ttpr-mono">{{ t('versions.swipe', { n: sw.swipeIndex }) }}</span>
@@ -190,7 +287,9 @@ function primaryVersion(floor: FloorEntry): SwipeVersion | null {
                   v-if="sw.baseStateId"
                   type="button"
                   class="ttpr-compare-quick"
+                  :disabled="loadingParentId === sw.id"
                   @click.stop="onCompareParent(sw)"
+                  @keydown.enter.stop
                 >
                   <Icon name="diff" :size="11" />
                   <span>{{ t('reader.modeDiff') }}</span>

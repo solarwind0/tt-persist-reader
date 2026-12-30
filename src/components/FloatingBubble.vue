@@ -21,8 +21,12 @@ const viewport = ref(props.host.getViewport());
 const dragging = ref(false);
 const localPos = ref<{ x: number; y: number } | null>(null);
 
+let activePointerId: number | null = null;
 let pointerStart = { x: 0, y: 0, originX: 0, originY: 0 };
 let moved = false;
+let suppressNextClick = false;
+let suppressClickTimer: ReturnType<typeof setTimeout> | null = null;
+let isUnmounted = false;
 let unsubViewport: (() => void) | null = null;
 
 function clampPosition(x: number, y: number): { x: number; y: number } {
@@ -52,10 +56,34 @@ const bubbleStyle = computed(() => ({
   top: `${resolvedPos.value.y}px`,
 }));
 
+function clearClickSuppression() {
+  suppressNextClick = false;
+  if (suppressClickTimer !== null) {
+    clearTimeout(suppressClickTimer);
+    suppressClickTimer = null;
+  }
+}
+
+function armClickSuppression() {
+  clearClickSuppression();
+  suppressNextClick = true;
+  suppressClickTimer = setTimeout(() => {
+    suppressNextClick = false;
+    suppressClickTimer = null;
+  }, 350);
+}
+
 function onPointerDown(e: PointerEvent) {
+  if (activePointerId !== null) return;
   if (e.button !== 0 && e.pointerType === 'mouse') return;
+
+  activePointerId = e.pointerId;
   const target = e.currentTarget as HTMLElement | null;
-  target?.setPointerCapture?.(e.pointerId);
+  try {
+    target?.setPointerCapture?.(e.pointerId);
+  } catch {
+    // Ignore unsupported capture errors
+  }
 
   const cur = resolvedPos.value;
   pointerStart = { x: e.clientX, y: e.clientY, originX: cur.x, originY: cur.y };
@@ -64,7 +92,7 @@ function onPointerDown(e: PointerEvent) {
 }
 
 function onPointerMove(e: PointerEvent) {
-  if (!dragging.value) return;
+  if (!dragging.value || e.pointerId !== activePointerId) return;
   const dx = e.clientX - pointerStart.x;
   const dy = e.clientY - pointerStart.y;
   if (!moved && Math.hypot(dx, dy) >= DRAG_THRESHOLD) {
@@ -76,30 +104,68 @@ function onPointerMove(e: PointerEvent) {
 }
 
 function onPointerUp(e: PointerEvent) {
-  if (!dragging.value) return;
+  if (!dragging.value || e.pointerId !== activePointerId) return;
   const target = e.currentTarget as HTMLElement | null;
-  target?.releasePointerCapture?.(e.pointerId);
-  dragging.value = false;
+  try {
+    target?.releasePointerCapture?.(e.pointerId);
+  } catch {
+    // Ignore release errors when capture was already lost
+  }
 
-  if (moved && localPos.value) {
-    const finalPos = clampPosition(localPos.value.x, localPos.value.y);
-    localPos.value = null;
+  const wasMoved = moved;
+  const finalLocal = localPos.value;
+
+  activePointerId = null;
+  dragging.value = false;
+  localPos.value = null;
+  moved = false;
+
+  if (wasMoved && finalLocal) {
+    armClickSuppression();
+    const finalPos = clampPosition(finalLocal.x, finalLocal.y);
     void props.settings.update({ bubbleX: finalPos.x, bubbleY: finalPos.y });
-  } else {
-    localPos.value = null;
-    void props.controller.toggle();
   }
 }
 
+function onPointerAbort(e: PointerEvent) {
+  if (activePointerId !== null && e.pointerId !== activePointerId) return;
+  if (activePointerId === null && !dragging.value) return;
+
+  if (moved) {
+    armClickSuppression();
+  }
+  activePointerId = null;
+  dragging.value = false;
+  localPos.value = null;
+  moved = false;
+}
+
+function onClick() {
+  if (suppressNextClick) {
+    clearClickSuppression();
+    return;
+  }
+  void props.controller.toggle();
+}
+
 onMounted(async () => {
-  unsubViewport = await props.host.subscribeViewport((vp) => {
-    viewport.value = vp;
+  const unsub = await props.host.subscribeViewport((vp) => {
+    if (!isUnmounted) {
+      viewport.value = vp;
+    }
   });
+  if (isUnmounted) {
+    unsub();
+    return;
+  }
+  unsubViewport = unsub;
 });
 
 onUnmounted(() => {
+  isUnmounted = true;
   unsubViewport?.();
   unsubViewport = null;
+  clearClickSuppression();
 });
 </script>
 
@@ -119,7 +185,9 @@ onUnmounted(() => {
     @pointerdown="onPointerDown"
     @pointermove="onPointerMove"
     @pointerup="onPointerUp"
-    @pointercancel="dragging = false"
+    @pointercancel="onPointerAbort"
+    @lostpointercapture="onPointerAbort"
+    @click="onClick"
   >
     <span class="ttpr-bubble-icon" aria-hidden="true">
       <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">

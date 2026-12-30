@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import {
   buildSplitRows,
   expandCollapsedSegment,
-  type DiffCollapsedSegment,
   type DiffRow,
+  type SplitDiffRow,
 } from '../core/diff';
 import { shortId, type SwipeVersion } from '../core/versions';
+import type { DiffLayoutMode } from '../host/settings-store';
 import { useI18n } from '../i18n';
 import type { ReaderController } from '../state/reader-controller';
 import Icon from './Icon.vue';
@@ -16,11 +17,91 @@ const props = defineProps<{
 }>();
 
 const { t } = useI18n();
+const NARROW_DIFF_BREAKPOINT = 860;
+
 const expandedFoldIds = ref<Set<string>>(new Set());
+const isNarrowViewport = ref(
+  typeof window !== 'undefined' ? window.innerWidth <= NARROW_DIFF_BREAKPOINT : false,
+);
 
 const diffState = computed(() => props.controller.diffState.value);
 const result = computed(() => diffState.value.result);
-const layout = computed(() => props.controller.diffLayout.value);
+const effectiveLayout = computed<DiffLayoutMode>(() =>
+  isNarrowViewport.value ? 'unified' : props.controller.diffLayout.value,
+);
+
+const hasUnknownPresence = computed(
+  () => diffState.value.basePresence === 'unknown' || diffState.value.targetPresence === 'unknown',
+);
+
+const isAddedOnly = computed(() => {
+  if (hasUnknownPresence.value) return false;
+  if (diffState.value.basePresence === 'absent' && diffState.value.targetPresence === 'present') {
+    return true;
+  }
+  return !diffState.value.baseFile && Boolean(diffState.value.targetFile);
+});
+
+const isDeletedOnly = computed(() => {
+  if (hasUnknownPresence.value) return false;
+  if (diffState.value.basePresence === 'present' && diffState.value.targetPresence === 'absent') {
+    return true;
+  }
+  return Boolean(diffState.value.baseFile) && !diffState.value.targetFile;
+});
+
+const trailingNewlineNotice = computed<string | null>(() => {
+  const res = result.value;
+  if (!res?.trailingNewlineChanged) return null;
+  if (res.newEndsWithNewline && !res.oldEndsWithNewline) {
+    return t('diff.trailingNewlineAdded');
+  }
+  if (!res.newEndsWithNewline && res.oldEndsWithNewline) {
+    return t('diff.trailingNewlineRemoved');
+  }
+  return null;
+});
+
+const showDiffStats = computed(() => {
+  if (diffState.value.status !== 'ready' || !result.value || result.value.tooLarge) return false;
+  return !result.value.identical || result.value.addedCount > 0 || result.value.removedCount > 0;
+});
+
+type DisplayDiffSegment =
+  | {
+      kind: 'collapsed';
+      id: string;
+      hiddenCount: number;
+    }
+  | {
+      kind: 'rows';
+      id: string;
+      rows: readonly DiffRow[];
+      splitRows: readonly SplitDiffRow[];
+    };
+
+const displaySegments = computed<DisplayDiffSegment[]>(() => {
+  const res = result.value;
+  if (!res || res.tooLarge) return [];
+  const expanded = expandedFoldIds.value;
+  const needSplit = effectiveLayout.value === 'split';
+  return res.segments.map((seg) => {
+    if (seg.kind === 'collapsed' && !expanded.has(seg.id)) {
+      return {
+        kind: 'collapsed',
+        id: seg.id,
+        hiddenCount: seg.hiddenCount,
+      };
+    }
+    const rows = seg.kind === 'hunk' ? seg.rows : expandCollapsedSegment(seg);
+    return {
+      kind: 'rows',
+      id: seg.id,
+      rows,
+      splitRows: needSplit ? buildSplitRows(rows) : [],
+    };
+  });
+});
 
 watch(
   () =>
@@ -29,6 +110,23 @@ watch(
     expandedFoldIds.value = new Set();
   },
 );
+
+function onWindowResize() {
+  isNarrowViewport.value = window.innerWidth <= NARROW_DIFF_BREAKPOINT;
+}
+
+onMounted(() => {
+  if (typeof window !== 'undefined') {
+    onWindowResize();
+    window.addEventListener('resize', onWindowResize);
+  }
+});
+
+onUnmounted(() => {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('resize', onWindowResize);
+  }
+});
 
 function formatVersionOption(v: SwipeVersion): string {
   const floor = t('versions.floor', { n: v.messageIndex });
@@ -69,14 +167,6 @@ const hasCollapsedFolds = computed(() => {
     (s) => s.kind === 'collapsed' && !expandedFoldIds.value.has(s.id),
   );
 });
-
-function getExpandedRows(seg: DiffCollapsedSegment): DiffRow[] {
-  return expandCollapsedSegment(seg);
-}
-
-function getSplitRows(rows: readonly DiffRow[]) {
-  return buildSplitRows(rows);
-}
 
 function rowMarker(kind: DiffRow['kind']): string {
   if (kind === 'added') return '+';
@@ -139,7 +229,7 @@ function rowMarker(kind: DiffRow['kind']): string {
 
       <div class="ttpr-diff-actions">
         <span
-          v-if="diffState.status === 'ready' && result && !result.tooLarge && !result.identical"
+          v-if="showDiffStats && result"
           class="ttpr-diff-stat-group"
         >
           <span class="ttpr-stat-add">{{ t('diff.addedLines', { n: result.addedCount }) }}</span>
@@ -150,15 +240,16 @@ function rowMarker(kind: DiffRow['kind']): string {
           <button
             type="button"
             class="ttpr-seg-btn"
-            :class="{ 'is-active': layout === 'unified' }"
+            :class="{ 'is-active': effectiveLayout === 'unified' }"
             @click="controller.setDiffLayout('unified')"
           >
             {{ t('diff.unified') }}
           </button>
           <button
+            v-if="!isNarrowViewport"
             type="button"
             class="ttpr-seg-btn ttpr-split-toggle"
-            :class="{ 'is-active': layout === 'split' }"
+            :class="{ 'is-active': effectiveLayout === 'split' }"
             @click="controller.setDiffLayout('split')"
           >
             {{ t('diff.split') }}
@@ -198,12 +289,20 @@ function rowMarker(kind: DiffRow['kind']): string {
 
     <!-- Diff Body -->
     <div class="ttpr-diff-scroll">
-      <div v-if="diffState.status === 'need_pair'" class="ttpr-empty-state">
+      <div v-if="diffState.status === 'idle'" class="ttpr-empty-state">
+        {{ t('diff.selectFile') }}
+      </div>
+
+      <div v-else-if="diffState.status === 'need_pair'" class="ttpr-empty-state">
         {{ t('diff.selectTwoVersions') }}
       </div>
 
       <div v-else-if="diffState.status === 'loading'" class="ttpr-empty-state">
         {{ t('app.loading') }}
+      </div>
+
+      <div v-else-if="diffState.status === 'unavailable'" class="ttpr-empty-state">
+        {{ t('diff.contentUnavailable') }}
       </div>
 
       <div v-else-if="diffState.status === 'both_missing'" class="ttpr-empty-state">
@@ -215,18 +314,24 @@ function rowMarker(kind: DiffRow['kind']): string {
       </div>
 
       <template v-else-if="diffState.status === 'ready' && result">
-        <div v-if="!diffState.baseFile && diffState.targetFile" class="ttpr-inline-banner is-added">
+        <div v-if="hasUnknownPresence" class="ttpr-inline-banner is-warning">
+          {{ t('diff.unknownPresence') }}
+        </div>
+        <div v-else-if="isAddedOnly" class="ttpr-inline-banner is-added">
           {{ t('diff.fileAddedOnly') }}
         </div>
-        <div v-else-if="diffState.baseFile && !diffState.targetFile" class="ttpr-inline-banner is-deleted">
+        <div v-else-if="isDeletedOnly" class="ttpr-inline-banner is-deleted">
           {{ t('diff.fileDeletedOnly') }}
         </div>
 
-        <div v-if="result.identical" class="ttpr-empty-state">
-          {{ t('diff.identical') }}
+        <div v-if="result.lineEndingOnlyChanged" class="ttpr-inline-banner is-info">
+          {{ t('diff.lineEndingOnly') }}
+        </div>
+        <div v-if="trailingNewlineNotice" class="ttpr-inline-banner is-info">
+          {{ trailingNewlineNotice }}
         </div>
 
-        <div v-else-if="result.tooLarge" class="ttpr-empty-state">
+        <div v-if="result.tooLarge" class="ttpr-empty-state">
           <p>
             {{
               t('diff.tooLargeNotice', {
@@ -244,10 +349,26 @@ function rowMarker(kind: DiffRow['kind']): string {
           </button>
         </div>
 
+        <!-- Existence change / metadata-only diff with 0 line hunks must NOT display diff.identical -->
+        <template
+          v-else-if="
+            (isAddedOnly ||
+              isDeletedOnly ||
+              (hasUnknownPresence && (!diffState.baseFile || !diffState.targetFile)) ||
+              result.lineEndingOnlyChanged ||
+              Boolean(trailingNewlineNotice)) &&
+            displaySegments.length === 0
+          "
+        />
+
+        <div v-else-if="result.identical" class="ttpr-empty-state">
+          {{ t('diff.identical') }}
+        </div>
+
         <!-- Unified Diff View -->
-        <div v-else-if="layout === 'unified'" class="ttpr-diff-table ttpr-diff-unified">
-          <template v-for="seg in result.segments" :key="seg.id">
-            <div v-if="seg.kind === 'collapsed' && !expandedFoldIds.has(seg.id)" class="ttpr-diff-fold">
+        <div v-else-if="effectiveLayout === 'unified'" class="ttpr-diff-table ttpr-diff-unified">
+          <template v-for="seg in displaySegments" :key="seg.id">
+            <div v-if="seg.kind === 'collapsed'" class="ttpr-diff-fold">
               <button type="button" class="ttpr-fold-btn" @click="expandFold(seg.id)">
                 {{ t('diff.expandHidden', { n: seg.hiddenCount }) }}
               </button>
@@ -255,7 +376,7 @@ function rowMarker(kind: DiffRow['kind']): string {
 
             <div v-else class="ttpr-diff-hunk">
               <div
-                v-for="(row, rIdx) in seg.kind === 'hunk' ? seg.rows : getExpandedRows(seg)"
+                v-for="(row, rIdx) in seg.rows"
                 :key="`${seg.id}-${rIdx}`"
                 class="ttpr-diff-row"
                 :class="`is-${row.kind}`"
@@ -280,8 +401,8 @@ function rowMarker(kind: DiffRow['kind']): string {
 
         <!-- Split (Side-by-Side) Diff View -->
         <div v-else class="ttpr-diff-table ttpr-diff-split">
-          <template v-for="seg in result.segments" :key="seg.id">
-            <div v-if="seg.kind === 'collapsed' && !expandedFoldIds.has(seg.id)" class="ttpr-diff-fold">
+          <template v-for="seg in displaySegments" :key="seg.id">
+            <div v-if="seg.kind === 'collapsed'" class="ttpr-diff-fold">
               <button type="button" class="ttpr-fold-btn" @click="expandFold(seg.id)">
                 {{ t('diff.expandHidden', { n: seg.hiddenCount }) }}
               </button>
@@ -289,7 +410,7 @@ function rowMarker(kind: DiffRow['kind']): string {
 
             <div v-else class="ttpr-diff-hunk">
               <div
-                v-for="(pair, rIdx) in getSplitRows(seg.kind === 'hunk' ? seg.rows : getExpandedRows(seg))"
+                v-for="(pair, rIdx) in seg.splitRows"
                 :key="`${seg.id}-sp-${rIdx}`"
                 class="ttpr-split-row"
               >

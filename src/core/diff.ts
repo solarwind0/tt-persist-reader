@@ -38,6 +38,10 @@ export type DiffSegment = DiffHunkSegment | DiffCollapsedSegment;
 export interface DiffResult {
   identical: boolean;
   tooLarge: boolean;
+  oldEndsWithNewline: boolean;
+  newEndsWithNewline: boolean;
+  trailingNewlineChanged: boolean;
+  lineEndingOnlyChanged: boolean;
   middleLines: number;
   middleChars: number;
   skippedCommonLines: number;
@@ -59,9 +63,12 @@ const DEFAULT_MAX_MIDDLE_CHARS = 400_000;
 const INLINE_DIFF_MAX_PAIR_LINES = 40;
 const INLINE_DIFF_MAX_LINE_CHARS = 1_500;
 
-function splitLines(text: string): string[] {
-  if (!text) return [];
-  const normalized = text.replace(/\r\n/g, '\n');
+function normalizeLineEndings(text: string): string {
+  return text.replace(/\r\n?/g, '\n');
+}
+
+function splitNormalizedLines(normalized: string): string[] {
+  if (!normalized) return [];
   const parts = normalized.split('\n');
   // Avoid spurious trailing empty line if file ends with \n
   if (parts.length > 1 && parts[parts.length - 1] === '') {
@@ -241,8 +248,15 @@ export function computeLineDiff(
   const maxMiddleChars = options?.maxMiddleChars ?? DEFAULT_MAX_MIDDLE_CHARS;
   const force = options?.force ?? false;
 
-  const oldLines = splitLines(oldText);
-  const newLines = splitLines(newText);
+  const oldNormalized = normalizeLineEndings(oldText);
+  const newNormalized = normalizeLineEndings(newText);
+  const oldEndsWithNewline = oldNormalized.endsWith('\n');
+  const newEndsWithNewline = newNormalized.endsWith('\n');
+
+  const oldLines = splitNormalizedLines(oldNormalized);
+  const newLines = splitNormalizedLines(newNormalized);
+  const trailingNewlineChanged =
+    oldLines.length > 0 && newLines.length > 0 && oldEndsWithNewline !== newEndsWithNewline;
 
   // 1) O(N) common prefix trim
   let prefixLen = 0;
@@ -251,11 +265,17 @@ export function computeLineDiff(
     prefixLen++;
   }
 
-  // Exact match fast exit
+  // Normalized lines match completely — check trailing newline and line-ending-only differences
   if (prefixLen === oldLines.length && prefixLen === newLines.length) {
+    const lineEndingOnlyChanged = !trailingNewlineChanged && oldText !== newText;
+    const identical = !trailingNewlineChanged && !lineEndingOnlyChanged;
     return {
-      identical: true,
+      identical,
       tooLarge: false,
+      oldEndsWithNewline,
+      newEndsWithNewline,
+      trailingNewlineChanged,
+      lineEndingOnlyChanged,
       middleLines: 0,
       middleChars: 0,
       skippedCommonLines: prefixLen,
@@ -287,6 +307,10 @@ export function computeLineDiff(
     return {
       identical: false,
       tooLarge: true,
+      oldEndsWithNewline,
+      newEndsWithNewline,
+      trailingNewlineChanged,
+      lineEndingOnlyChanged: false,
       middleLines,
       middleChars,
       skippedCommonLines: prefixLen + suffixLen,
@@ -367,6 +391,10 @@ export function computeLineDiff(
   return {
     identical: false,
     tooLarge: false,
+    oldEndsWithNewline,
+    newEndsWithNewline,
+    trailingNewlineChanged,
+    lineEndingOnlyChanged: false,
     middleLines,
     middleChars,
     skippedCommonLines: prefixLen + suffixLen,

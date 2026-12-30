@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   buildFileTree,
   computeCrossVersionFileStatuses,
@@ -49,7 +49,7 @@ function wrapFloors(versions: SwipeVersion[]): FloorEntry[] {
 describe('normalizePersistPath', () => {
   it('accepts valid persist paths and rejects traversal or external paths', () => {
     expect(normalizePersistPath('persist/state.md')).toBe('persist/state.md');
-    expect(normalizePersistPath('./persist/characters//alice.md')).toBe('persist/characters/alice.md');
+    expect(normalizePersistPath('./persist/characters//测试角色.md')).toBe('persist/characters/测试角色.md');
     expect(normalizePersistPath('persist\\notes\\a.txt')).toBe('persist/notes/a.txt');
 
     expect(normalizePersistPath('persist/')).toBeNull();
@@ -60,7 +60,7 @@ describe('normalizePersistPath', () => {
   });
 });
 
-describe('4-layer manifest discovery and chain replay', () => {
+describe('hybrid manifest discovery and chain replay', () => {
   it('replays persistent_changes_committed along ancestor chain including shell-created and deleted files', async () => {
     const v1 = makeVersion(2, 'run_1', 'state-1', null);
     const v2 = makeVersion(4, 'run_2', 'state-2', 'state-1');
@@ -105,7 +105,7 @@ describe('4-layer manifest discovery and chain replay', () => {
             stateId: 'state-3',
             baseStateId: 'state-2',
             changes: [
-              { kind: 'added', path: 'persist/characters/alice.md', sha256: 'sha-alice-1', bytes: 200 },
+              { kind: 'added', path: 'persist/characters/测试角色.md', sha256: 'sha-profile-1', bytes: 200 },
             ],
           },
         },
@@ -127,7 +127,7 @@ describe('4-layer manifest discovery and chain replay', () => {
     // Inspect v3: temp_note.md was deleted earlier so it should NOT appear in v3
     const m3 = await discoverPersistManifest(v3, floors, deps);
     expect(m3.byPath.has('persist/temp_note.md')).toBe(false);
-    expect(m3.byPath.get('persist/characters/alice.md')?.changeKind).toBe('added');
+    expect(m3.byPath.get('persist/characters/测试角色.md')?.changeKind).toBe('added');
     expect(m3.byPath.get('persist/shell_created.md')?.changeKind).toBe('unchanged');
 
     // Cross-version diff between v1 and v3
@@ -137,70 +137,30 @@ describe('4-layer manifest discovery and chain replay', () => {
     expect(byPath.get('persist/index.md')).toBe('modified');
     expect(byPath.get('persist/shell_created.md')).toBe('unchanged');
     expect(byPath.get('persist/temp_note.md')).toBe('deleted');
-    expect(byPath.get('persist/characters/alice.md')).toBe('added');
+    expect(byPath.get('persist/characters/测试角色.md')).toBe('added');
   });
 
-  it('merges workspace.list_files results and written events when ancestor runs are pruned', async () => {
-    const v10 = makeVersion(20, 'run_10', 'state-10', 'state-missing-9');
-    const floors = wrapFloors([v10]);
-
-    const listResultJson = JSON.stringify({
-      callId: 'call_1',
-      toolId: 'builtin:workspace.list_files',
-      structured: {
-        entries: [
-          { kind: 'file', path: 'persist/index.md' },
-          { kind: 'file', path: 'persist/summaries.md' },
-          { kind: 'directory', path: 'persist/characters' },
-          { kind: 'file', path: 'output/main.md' },
-        ],
-      },
-    });
-
-    const deps: ManifestDiscoveryDeps = {
+  it('keeps uncommitted write hints partial and never reads list_files results', async () => {
+    const version = makeVersion(2, 'run', 's', 'missing');
+    const readWorkspaceFile = vi.fn(async () => null);
+    const manifest = await discoverPersistManifest(version, wrapFloors([version]), {
       getRunEvents: async () => [
-        { seq: 1, type: 'tool_call_requested', payload: { name: 'workspace.list_files', callId: 'call_1' } },
-        { seq: 2, type: 'tool_result_stored', payload: { callId: 'call_1', path: 'tool-results/call_1.json' } },
-        { seq: 3, type: 'workspace_file_written', payload: { path: 'persist/state.md', sha256: 'sha-state' } },
-      ],
-      readWorkspaceFile: async (_runId, path): Promise<ReadWorkspaceFileResult | null> => {
-        if (path === 'tool-results/call_1.json') {
-          return { path, text: listResultJson, chars: listResultJson.length, words: 10, sha256: 'sha-tr' };
-        }
-        return null;
-      },
-    };
-
-    const manifest = await discoverPersistManifest(v10, floors, deps);
-    expect(manifest.files.map((f) => f.path)).toEqual([
-      'persist/index.md',
-      'persist/state.md',
-      'persist/summaries.md',
-    ]);
-    expect(pickDefaultFile(manifest.files)).toBe('persist/index.md');
-
-    const tree = buildFileTree(manifest.files);
-    expect(tree.map((n) => n.name)).toEqual(['index.md', 'state.md', 'summaries.md']);
+        { seq: 1, type: 'tool_call_requested', payload: { name: 'workspace.list_files', callId: 'call' } },
+        { seq: 2, type: 'tool_result_stored', payload: { callId: 'call', path: 'tool-results/call.json' } },
+        { seq: 3, type: 'workspace_file_written', payload: { path: 'persist/state.md' } },
+      ], readWorkspaceFile,
+    });
+    expect(manifest.source).toBe('partial');
+    expect(manifest.mayBeIncomplete).toBe(true);
+    expect(pickDefaultFile(manifest.files)).toBe('persist/state.md');
+    expect(manifest.files).toHaveLength(1);
+    expect(readWorkspaceFile).not.toHaveBeenCalled();
   });
 
   it('never treats Chinese subdirectory paths from list_files resourceRefs as files and preserves nested files', async () => {
     const v1 = makeVersion(2, 'run_c1', 'state-c1', null);
     const v2 = makeVersion(4, 'run_c2', 'state-c2', 'state-c1');
     const floors = wrapFloors([v1, v2]);
-
-    const listResultJson = JSON.stringify({
-      callId: 'call_dir',
-      toolId: 'builtin:workspace.list_files',
-      content:
-        'persist/characters/测试角色/\npersist/characters/测试角色/profile.md\npersist/characters/测试角色/relationships.md',
-      structured: {
-        entries: [
-          { kind: 'directory', path: 'persist/characters/测试角色' },
-          { kind: 'file', path: 'persist/characters/测试角色/profile.md' },
-          { kind: 'file', path: 'persist/characters/测试角色/relationships.md' },
-        ],
-      },
-    });
 
     const deps: ManifestDiscoveryDeps = {
       getRunEvents: async (runId) => {
@@ -210,7 +170,10 @@ describe('4-layer manifest discovery and chain replay', () => {
               seq: 5,
               type: 'persistent_changes_committed',
               payload: {
-                changes: [{ kind: 'added', path: 'persist/world/lore.md', sha256: 'sha-lore' }],
+                changes: [
+                  { kind: 'added', path: 'persist/world/lore.md', sha256: 'sha-lore' },
+                  { kind: 'added', path: 'persist/characters/测试角色/relationships.md' },
+                ],
               },
             },
           ];
@@ -241,15 +204,11 @@ describe('4-layer manifest discovery and chain replay', () => {
           },
         ];
       },
-      readWorkspaceFile: async (_runId, path): Promise<ReadWorkspaceFileResult | null> => {
-        if (path === 'tool-results/call_dir.json') {
-          return { path, text: listResultJson, chars: listResultJson.length, words: 10, sha256: 'sha-list' };
-        }
-        return null;
-      },
+      readWorkspaceFile: vi.fn(async () => null),
     };
 
     const manifest = await discoverPersistManifest(v2, floors, deps);
+    expect(deps.readWorkspaceFile).not.toHaveBeenCalled();
     // Directory path must NOT appear as a file entry
     expect(manifest.byPath.has('persist/characters/测试角色')).toBe(false);
     // Nested files + earlier ancestor files must both be present
@@ -266,7 +225,7 @@ describe('4-layer manifest discovery and chain replay', () => {
     expect(charDir?.changedDescendants).toBe(1);
   });
 
-  it('does not speculatively probe missing convention files when Layers 1-3 already discovered files', async () => {
+  it('does not speculatively probe missing convention files when replay already discovered files', async () => {
     const v1 = makeVersion(2, 'run_p1', 'state-p1', null);
     const floors = wrapFloors([v1]);
     const probedPaths: string[] = [];
@@ -297,5 +256,131 @@ describe('4-layer manifest discovery and chain replay', () => {
     ]);
     // Zero speculative readWorkspaceFile calls -> no spurious TauriTavern backend-error toasts!
     expect(probedPaths).toEqual([]);
+  });
+
+  const root = makeVersion(0, 'root', 's0', null);
+  const child = makeVersion(1, 'child', 's1', 's0');
+  const added = { kind: 'added', path: 'persist/a', sha256: 'before', bytes: 2 };
+  const changed = { ...added, kind: 'modified', sha256: 'after' };
+  function commit(v: SwipeVersion, changes: unknown[], seq = 1): AgentRunEvent {
+    return { seq, type: 'persistent_changes_committed', payload: { stateId: v.stateId, baseStateId: v.baseStateId, changes } };
+  }
+
+  it('replays empty commits and no-ops over a complete cached ancestor without probing any workspace', async () => {
+    const noop = makeVersion(2, 'noop', 's1', 's1');
+    const floors = wrapFloors([root, child, noop]);
+    const readWorkspaceFile = vi.fn(async () => null);
+    const cached = await discoverPersistManifest(root, floors, { getRunEvents: async () => [commit(root, [added])], readWorkspaceFile });
+    const getRunEvents = vi.fn(async (id: string) => [
+      { seq: 1, type: 'workspace_patch_applied', payload: { path: 'persist/tmp' } },
+      { seq: 2, type: 'workspace_file_written', payload: { path: 'persist/ghost' } },
+      { seq: 3, type: 'tool_call_completed', payload: { name: 'workspace.read_file', resourceRefs: ['persist/unrelated'] } },
+      id === 'child' ? commit(child, [changed], 4) : commit(noop, [], 4),
+    ]);
+    const result = await discoverPersistManifest(noop, floors, {
+      getRunEvents, readWorkspaceFile, getCachedManifest: id => id === root.id ? cached : undefined,
+    });
+    expect(result).toMatchObject({ source: 'replay', mayBeIncomplete: false, issues: [] });
+    expect(result.files).toMatchObject([{ path: 'persist/a', sha256: 'after', changeKind: 'unchanged' }]);
+    expect(getRunEvents.mock.calls.flat()).toEqual(['noop', 'child']);
+    expect(readWorkspaceFile).not.toHaveBeenCalled();
+  });
+
+  it.each(['s0', 'different'])('uses exactly one target input snapshot only if its base matches (%s)', async baseStateId => {
+    const readWorkspaceFile = vi.fn(async (_run: string, path: string): Promise<ReadWorkspaceFileResult> => ({
+      path, chars: 0, words: 0, sha256: '', text: JSON.stringify({ baseStateId, files: [added, { ...added, path: 'persist/b' }] }),
+    }));
+    const result = await discoverPersistManifest(child, wrapFloors([child]), {
+      readWorkspaceFile, getRunEvents: async () => [commit(child, [changed])],
+    });
+    expect(readWorkspaceFile.mock.calls).toEqual([['child', 'input/persist_snapshot.json']]);
+    expect(result.source).toBe(baseStateId === 's0' ? 'snapshot' : 'partial');
+    expect(result.mayBeIncomplete).toBe(baseStateId !== 's0');
+    expect(result.byPath.get('persist/b')?.sha256).toBe(baseStateId === 's0' ? 'before' : undefined);
+    expect(result.byPath.get('persist/a')?.sha256).toBe('after');
+  });
+
+  it('finds a commit after 8000 events from the tail and limits missing history to four pages', async () => {
+    const events: AgentRunEvent[] = Array.from({ length: 9000 }, (_, i) => ({ type: 'log', seq: i + 1 }));
+    events[8300] = commit(root, [added], 8301);
+    const readRunEvents = vi.fn(async ({ beforeSeq = 0, limit = 0 }) => {
+      const page = events.filter(event => event.seq < beforeSeq).slice(-limit);
+      return { events: page, minSeq: page[0].seq, maxSeq: page[page.length - 1].seq };
+    });
+    const deps = { readRunEvents, readWorkspaceFile: vi.fn(async () => null) };
+    const result = await discoverPersistManifest(root, wrapFloors([root]), deps);
+    expect(result.files).toHaveLength(1);
+    expect(readRunEvents.mock.calls.map(call => call[0].beforeSeq)).toEqual([Number.MAX_SAFE_INTEGER, 8501]);
+    readRunEvents.mockClear();
+    events[8300].type = 'log';
+    const missing = await discoverPersistManifest(root, wrapFloors([root]), deps);
+    expect(missing.issues).toContain('history_truncated');
+    expect(readRunEvents).toHaveBeenCalledTimes(4);
+    expect(deps.readWorkspaceFile).not.toHaveBeenCalled();
+  });
+
+  it('uses unknown for missing hashes and partial gaps, including in changed-only trees', async () => {
+    const before = await discoverPersistManifest(root, [], {
+      getRunEvents: async () => [commit(root, [added, { ...added, path: 'persist/b' }])], readWorkspaceFile: async () => null,
+    });
+    const after = await discoverPersistManifest(child, [], {
+      getRunEvents: async () => [commit(child, [{ ...changed, sha256: undefined }])], readWorkspaceFile: async () => null,
+    });
+    const statuses = computeCrossVersionFileStatuses(before, after);
+    expect(statuses.map(item => item.status)).toEqual(['unknown', 'unknown']);
+    expect(computeCrossVersionFileStatuses(after, before)[1].status).toBe('unknown');
+    const hashes = new Map([['persist/a', { targetSha: 'before' }]]);
+    expect(computeCrossVersionFileStatuses(before, after, hashes)[0].status).toBe('unchanged');
+    expect(buildFileTree(before.files, new Map(statuses.map(s => [s.path, s.status])), true)).toHaveLength(2);
+  });
+
+  it('distinguishes a historical commit from the latest /fix and rejects malformed commits', async () => {
+    const deps = { getRunEvents: async () => [commit(root, [added]), commit({ ...root, stateId: 'fix' }, [changed], 2)],
+      readWorkspaceFile: vi.fn(async () => null) };
+    const result = await discoverPersistManifest(root, [], deps);
+    expect(result.stateMismatch).toBe(true);
+    expect(result.issues).toContain('state_mismatch');
+    expect(result.files[0].sha256).toBe('before');
+    const invalid = await discoverPersistManifest(root, [], { ...deps, getRunEvents: async () => [commit(root, [null])] });
+    expect(invalid.issues).toContain('invalid_commit');
+    expect(invalid.files).toEqual([]);
+    expect(deps.readWorkspaceFile).not.toHaveBeenCalled();
+  });
+
+  it('keeps missing no-op ancestry distinct from a true cycle and permits a snapshot anchor', async () => {
+    const first = makeVersion(1, 'one', 's', 's');
+    const second = makeVersion(2, 'two', 's', 's');
+    const readWorkspaceFile = vi.fn(async (_run: string, path: string) => ({
+      path, text: JSON.stringify({ baseStateId: 's', files: [added] }), chars: 0, words: 0, sha256: '',
+    }));
+    const result = await discoverPersistManifest(second, wrapFloors([first, second]), {
+      readWorkspaceFile, getRunEvents: async () => [commit(second, [])],
+    });
+    expect(result.source).toBe('snapshot');
+    expect(result.issues).not.toContain('cycle');
+    expect(readWorkspaceFile).toHaveBeenCalledTimes(1);
+    const loop = { ...root, baseStateId: 's1' };
+    const invalid = await discoverPersistManifest(child, wrapFloors([loop, child]), {
+      readWorkspaceFile, getRunEvents: async id => [commit(id === 'root' ? loop : child, [])],
+    });
+    expect(invalid.issues).toContain('cycle');
+    expect(invalid.mayBeIncomplete).toBe(true);
+    expect(readWorkspaceFile).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows a directory replaced with a file even when its children have explicit tombstones', async () => {
+    const readWorkspaceFile = vi.fn(async () => null);
+    const result = await discoverPersistManifest(child, wrapFloors([root, child]), {
+      readWorkspaceFile,
+      getRunEvents: async id => id === 'root' ? [commit(root, [{ ...added, path: 'persist/a/sub' }])] : [
+        commit(child, [
+          { path: 'persist/a/sub', kind: 'deleted' },
+          { path: 'persist/a/', kind: 'directory_deleted' },
+          added,
+        ]),
+      ],
+    });
+    expect(buildFileTree(result.files)).toMatchObject([{ path: 'persist/a', kind: 'file' }]);
+    expect(readWorkspaceFile).not.toHaveBeenCalled();
   });
 });

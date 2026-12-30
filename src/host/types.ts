@@ -124,6 +124,19 @@ export interface AgentRunEvent {
   payload?: Record<string, unknown>;
 }
 
+export interface RunEventPageRequest {
+  runId: string;
+  beforeSeq?: number;
+  afterSeq?: number;
+  limit?: number;
+}
+
+export interface RunEventPage {
+  events: AgentRunEvent[];
+  minSeq: number | null;
+  maxSeq: number | null;
+}
+
 export interface ReadWorkspaceFileResult {
   path: string;
   text: string;
@@ -255,6 +268,7 @@ export interface HostClient {
   readHistoryTail: (handle: ChatHandle, limit: number) => Promise<ChatHistoryPage>;
   readHistoryBefore: (handle: ChatHandle, page: ChatHistoryPage, limit: number) => Promise<ChatHistoryPage>;
   readWorkspaceFile: (runId: string, path: string) => Promise<ReadWorkspaceFileResult | null>;
+  readRunEvents: (request: RunEventPageRequest) => Promise<RunEventPage>;
   readAllRunEvents: (runId: string, maxPages?: number) => Promise<AgentRunEvent[]>;
   listRuns: (options: {
     chatRef?: ChatRef;
@@ -262,7 +276,11 @@ export interface HostClient {
     statuses?: AgentRunStatus[];
     limit?: number;
   }) => Promise<AgentRunSummary[]>;
-  subscribeRun: (runId: string, handler: (event: AgentRunEvent) => void) => HostUnsubscribe | null;
+  subscribeRun: (
+    runId: string,
+    handler: (event: AgentRunEvent) => void,
+    options?: { afterSeq?: number },
+  ) => HostUnsubscribe | null;
   formatLegacyMarkdown: (text: string) => string;
   sanitizeHtml: (html: string) => string;
   highlightCode: (code: string, language?: string) => string | null;

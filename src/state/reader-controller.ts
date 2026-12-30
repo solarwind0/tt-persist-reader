@@ -1,4 +1,8 @@
 import { computed, markRaw, ref, shallowRef, type ComputedRef, type Ref, type ShallowRef } from 'vue';
+import type { ComparisonKind, FilePresence, OpenPathResult, ParentResolution, WorkspaceAvailability } from '../contracts';
+import { createI18n } from '../i18n';
+import { OperationGuard, type IsCurrent } from './operation-guard';
+import { parsePersistSnapshot, type PersistSnapshot } from '../core/persist-snapshot';
 import { computeLineDiff, type DiffResult } from '../core/diff';
 import { LruCache } from '../core/lru-cache';
 import {
@@ -7,17 +11,14 @@ import {
   discoverPersistManifest,
   normalizePersistPath,
   pickDefaultFile,
-  type FileChangeKind,
+  filePresence,
+  normalizeManualPersistInput,
   type FileTreeNode,
   type PersistFileEntry,
   type PersistManifest,
 } from '../core/manifest-replay';
-import {
-  prepareDocument,
-  renderGfmChunk,
-  renderPlainCodeChunk,
-  type PreparedDocument,
-} from '../core/markdown';
+import * as markdownEngine from '../core/markdown';
+import type { PreparedDocument } from '../core/markdown';
 import {
   buildStateIndex,
   extractFloorsFromMessages,
@@ -25,6 +26,7 @@ import {
   findVersionById,
   mergeFloorsDescending,
   pickLatestStableVersion,
+  versionContentKey,
   type FloorEntry,
   type SwipeVersion,
 } from '../core/versions';
@@ -32,7 +34,7 @@ import { isDirectoryError } from '../host/client';
 import type { DiffLayoutMode, SettingsStore } from '../host/settings-store';
 import {
   ACTIVE_AGENT_RUN_STATUSES,
-  type AgentRunEvent,
+  type RunEventPage,
   type ChatHandle,
   type ChatHistoryPage,
   type ChatRef,
@@ -46,14 +48,16 @@ export type MobileTab = 'versions' | 'files' | 'content';
 
 export interface ActiveFileState {
   path: string;
-  status: 'idle' | 'loading' | 'ready' | 'missing' | 'deleted' | 'directory' | 'error';
+  status: 'idle' | 'loading' | 'ready' | 'missing' | 'deleted' | 'directory' | 'unavailable' | 'error';
   errorMessage?: string;
   file?: ReadWorkspaceFileResult;
   document?: PreparedDocument;
 }
 
 export interface DiffState {
-  status: 'idle' | 'loading' | 'ready' | 'need_pair' | 'both_missing' | 'error';
+  status: 'idle' | 'loading' | 'ready' | 'need_pair' | 'both_missing' | 'unavailable' | 'error';
+  basePresence: FilePresence;
+  targetPresence: FilePresence;
   errorMessage?: string;
   baseFile: ReadWorkspaceFileResult | null;
   targetFile: ReadWorkspaceFileResult | null;
@@ -61,6 +65,7 @@ export interface DiffState {
 }
 
 export interface ReaderController {
+  chatEpoch: Ref<number>;
   isOpen: Ref<boolean>;
   hostAvailable: Ref<boolean>;
   hasChat: Ref<boolean>;
@@ -69,6 +74,9 @@ export interface ReaderController {
   hasMoreHistory: Ref<boolean>;
   isAgentRunning: Ref<boolean>;
   hasNewVersionNotice: Ref<boolean>;
+  refreshError: Ref<string | null>;
+  workspaceAvailability: ComputedRef<WorkspaceAvailability>;
+  parentResolution: ComputedRef<ParentResolution>;
   globalError: Ref<string | null>;
   toastMessage: Ref<string | null>;
 
@@ -101,7 +109,7 @@ export interface ReaderController {
   open: () => Promise<void>;
   close: () => void;
   toggle: () => Promise<void>;
-  refresh: (options?: { jumpToLatest?: boolean }) => Promise<void>;
+  refresh: (options?: RefreshOptions) => Promise<void>;
   loadEarlierFloors: () => Promise<void>;
   selectVersion: (versionId: string) => Promise<void>;
   selectFile: (path: string) => Promise<void>;
@@ -109,18 +117,54 @@ export interface ReaderController {
   setDiffLayout: (layout: DiffLayoutMode) => void;
   setOnlyChangedFiles: (val: boolean) => void;
   toggleToc: () => void;
+  loadParentVersion: (versionId?: string) => Promise<ParentResolution>;
   compareWithParent: (versionId?: string) => Promise<void>;
   setComparePair: (baseId: string | null, targetId: string | null) => Promise<void>;
   swapCompareVersions: () => Promise<void>;
   exitCompareMode: () => Promise<void>;
   forceComputeDiff: () => Promise<void>;
-  openManualPath: (rawPath: string) => Promise<boolean>;
-  navigateInternalLink: (targetPath: string) => Promise<boolean>;
+  openManualPath: (rawPath: string) => Promise<OpenPathResult>;
+  navigateInternalLink: (targetPath: string, fragment?: string) => Promise<OpenPathResult>;
   switchToLatestVersion: () => Promise<void>;
   dismissNewVersionNotice: () => void;
   renderChunkHtml: (chunkIndex: number) => string;
   showToast: (msg: string) => void;
   dispose: () => void;
+}
+
+interface RefreshOptions {
+  jumpToLatest?: boolean;
+  force?: boolean;
+  resetWindow?: boolean;
+}
+
+export interface RunArtifactState {
+  workspace: WorkspaceAvailability;
+  snapshot: 'unknown' | 'available' | 'missing' | 'invalid';
+}
+
+function createChatCache() {
+  return {
+    runStates: new Map<string, string>(),
+    pendingCommits: new Map<string, string>(),
+    events: new LruCache<string, RunEventPage>(80),
+    files: new LruCache<string, ReadWorkspaceFileResult>(120),
+    hashes: new LruCache<string, ReadWorkspaceFileResult>(120),
+    manifests: new LruCache<string, PersistManifest>(40),
+    snapshots: new LruCache<string, PersistSnapshot>(16),
+    snapshotInflight: new Map<string, Promise<ReadWorkspaceFileResult | null>>(),
+    artifacts: new Map<string, RunArtifactState>(),
+    manualPaths: new Map<string, Set<string>>(),
+    renderedChunks: new WeakMap<PreparedDocument, Map<string, string>>(),
+  };
+}
+
+function emptyDiff(status: DiffState['status']): DiffState {
+  return { status, basePresence: 'unknown', targetPresence: 'unknown', baseFile: null, targetFile: null, result: null };
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 const HISTORY_PAGE_SIZE = 24;
@@ -137,6 +181,7 @@ export function createReaderController(
   host: HostClient,
   settings: SettingsStore,
 ): ReaderController {
+  const chatEpoch = ref(0);
   const isOpen = ref(false);
   const hostAvailable = ref(host.isAvailable());
   const hasChat = ref(false);
@@ -145,6 +190,7 @@ export function createReaderController(
   const hasMoreHistory = ref(false);
   const isAgentRunning = ref(false);
   const hasNewVersionNotice = ref(false);
+  const refreshError = ref<string | null>(null);
   const globalError = ref<string | null>(null);
   const toastMessage = ref<string | null>(null);
 
@@ -163,31 +209,22 @@ export function createReaderController(
   const currentManifest = shallowRef<PersistManifest | null>(null);
   const compareBaseManifest = shallowRef<PersistManifest | null>(null);
   const compareTargetManifest = shallowRef<PersistManifest | null>(null);
-  const crossVersionDiffMap = shallowRef<Map<string, FileChangeKind> | null>(null);
+  const crossVersionDiffMap = shallowRef<Map<string, ComparisonKind> | null>(null);
   const manifestLoading = ref(false);
   const selectedFilePath = ref<string | null>(null);
   const activeFile = shallowRef<ActiveFileState>({ path: '', status: 'idle' });
-  const diffState = shallowRef<DiffState>({
-    status: 'idle',
-    baseFile: null,
-    targetFile: null,
-    result: null,
-  });
-
-  // Per-chat bounded caches (cleared whenever chat changes)
-  const eventsCache = new LruCache<string, AgentRunEvent[]>(80);
-  const fileCache = new LruCache<string, ReadWorkspaceFileResult | null>(120);
-  const manifestCache = new LruCache<string, PersistManifest>(40);
-  const renderedChunkCache = new LruCache<string, string>(160);
-  const manualPaths = new Set<string>();
-
+  const diffState = shallowRef<DiffState>(emptyDiff('idle'));
+  const guard = new OperationGuard();
+  const { t } = createI18n();
+  let cache = createChatCache();
+  let loadedPages = 0;
+  let activeRunIds = new Set<string>();
   let currentChatSig = '';
   let currentChatHandle: ChatHandle | null = null;
   let oldestLoadedPage: ChatHistoryPage | null = null;
-  let loadToken = 0;
-  let fileLoadToken = 0;
   let activeRunSub: HostUnsubscribe | null = null;
   let subscribedRunId: string | null = null;
+  let subscriptionRevision = 0;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let refreshDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -238,6 +275,7 @@ export function createReaderController(
   });
 
   function showToast(msg: string): void {
+    if (!guard.active) return;
     toastMessage.value = msg;
     if (toastTimer !== null) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
@@ -246,310 +284,356 @@ export function createReaderController(
     }, 3200);
   }
 
+  const workspace = ref<WorkspaceAvailability>('unknown');
+  const workspaceAvailability = computed(() => workspace.value);
+  const parentResolution = computed(() => resolveParent(selectedVersion.value));
+
+  function resolveParent(version: SwipeVersion | null): ParentResolution {
+    if (!version) return { kind: 'unavailable' };
+    if (!version.baseStateId) return { kind: 'root' };
+    const parent = findParentVersion(version, floors.value, stateIndex.value);
+    return parent ? { kind: 'found', version: parent } : { kind: hasMoreHistory.value ? 'not_loaded' : 'unavailable' };
+  }
+
   function clearRunSubscription(): void {
-    if (activeRunSub) {
+    subscriptionRevision++;
+    const unsubscribe = activeRunSub;
+    activeRunSub = null;
+    subscribedRunId = null;
+    if (unsubscribe) {
       try {
-        void activeRunSub();
+        void Promise.resolve(unsubscribe()).catch(() => {});
       } catch {
-        // Ignore
+        // The host can tear down a run before its subscription is released.
       }
-      activeRunSub = null;
-      subscribedRunId = null;
     }
   }
 
-  function resetChatState(): void {
-    clearRunSubscription();
-    eventsCache.clear();
-    fileCache.clear();
-    manifestCache.clear();
-    renderedChunkCache.clear();
-    manualPaths.clear();
-    oldestLoadedPage = null;
-    hasMoreHistory.value = false;
-    floors.value = [];
-    selectedVersionId.value = null;
-    latestStableVersionId.value = null;
-    compareBaseId.value = null;
-    compareTargetId.value = null;
-    currentManifest.value = null;
+  function clearComparison(): void {
     compareBaseManifest.value = null;
     compareTargetManifest.value = null;
     crossVersionDiffMap.value = null;
+    diffState.value = emptyDiff('idle');
+  }
+
+  function clearSelection(): void {
+    guard.begin('selection');
+    manifestLoading.value = false;
+    selectedVersionId.value = null;
+    compareBaseId.value = null;
+    compareTargetId.value = null;
+    currentManifest.value = null;
+    clearComparison();
     selectedFilePath.value = null;
     activeFile.value = { path: '', status: 'idle' };
-    diffState.value = { status: 'idle', baseFile: null, targetFile: null, result: null };
+    workspace.value = 'unknown';
     hasNewVersionNotice.value = false;
-    globalError.value = null;
   }
 
-  async function getCachedRunEvents(runId: string): Promise<AgentRunEvent[]> {
-    const cached = eventsCache.get(runId);
-    if (cached) return cached;
-    const events = await host.readAllRunEvents(runId);
-    eventsCache.set(runId, events);
-    return events;
+  function resetChatState(): void {
+    chatEpoch.value = guard.changeChat();
+    clearRunSubscription();
+    if (toastTimer !== null) clearTimeout(toastTimer);
+    if (refreshDebounceTimer !== null) clearTimeout(refreshDebounceTimer);
+    toastMessage.value = null;
+    currentChatSig = '';
+    currentChatHandle = null;
+    cache = createChatCache();
+    oldestLoadedPage = null;
+    loadedPages = 0;
+    activeRunIds = new Set();
+    isAgentRunning.value = false;
+    loadingEarlier.value = loading.value = hasChat.value = hasMoreHistory.value = false;
+    floors.value = [];
+    latestStableVersionId.value = null;
+    clearSelection();
+    globalError.value = refreshError.value = null;
   }
 
-  async function readCachedFile(runId: string, path: string): Promise<ReadWorkspaceFileResult | null> {
-    const key = `${runId}::${path}`;
-    if (fileCache.has(key)) {
-      return fileCache.get(key) ?? null;
+  function artifact(runId: string): RunArtifactState {
+    return cache.artifacts.get(runId) ?? { workspace: 'unknown', snapshot: 'unknown' };
+  }
+
+  function updateArtifact(runId: string, patch: Partial<RunArtifactState>): void {
+    const state = { ...artifact(runId), ...patch };
+    cache.artifacts.set(runId, state);
+    if (selectedVersion.value?.runId === runId) workspace.value = state.workspace;
+  }
+
+  function invalidateRun(runId: string): void {
+    const prefix = encodeURIComponent(runId) + ':';
+    cache.events.deleteWhere(key => key.startsWith(prefix));
+    cache.files.deleteWhere(key => key.startsWith(prefix));
+    cache.manifests.clear();
+    cache.artifacts.delete(runId);
+    cache.snapshots.delete(runId);
+    cache.snapshotInflight.delete(runId);
+  }
+
+  function trackRunStates(versions: SwipeVersion[]): void {
+    // A run may disappear while /fix is pending and return in a later history window.
+    const seen = new Set<string>();
+    for (const { runId, stateId } of versions) {
+      if (seen.has(runId)) continue;
+      seen.add(runId);
+      const previous = cache.runStates.get(runId);
+      if (previous && previous !== stateId) invalidateRun(runId);
+      if (cache.pendingCommits.get(runId) === stateId || previous !== stateId) cache.pendingCommits.delete(runId);
+      cache.runStates.set(runId, stateId);
     }
-    const res = await host.readWorkspaceFile(runId, path);
-    fileCache.set(key, res);
-    return res;
   }
 
-  async function getManifestForVersion(version: SwipeVersion): Promise<PersistManifest> {
-    const manualSig = [...manualPaths].sort().join('|');
-    const cacheKey = `${version.id}::${manualSig}`;
-    const cached = manifestCache.get(cacheKey);
-    if (cached) return cached;
+  async function getSnapshot(runId: string, current: IsCurrent): Promise<PersistSnapshot | null> {
+    if (!current()) return null;
+    const state = artifact(runId);
+    if (state.snapshot === 'missing' || state.snapshot === 'invalid') return null;
+    const saved = cache.snapshots.get(runId);
+    if (saved) return saved;
+    const inflight = cache.snapshotInflight;
+    const request = inflight.get(runId) ?? host.readWorkspaceFile(runId, 'input/persist_snapshot.json');
+    inflight.set(runId, request);
+    try {
+      const file = await request;
+      if (!current()) return null;
+      if (!file) {
+        updateArtifact(runId, { snapshot: 'missing', workspace: 'suspected_slim' });
+        return null;
+      }
+      const parsed = parsePersistSnapshot(file.text);
+      if (!parsed.ok) {
+        updateArtifact(runId, { snapshot: 'invalid' });
+        return null;
+      }
+      updateArtifact(runId, { snapshot: 'available', workspace: 'available' });
+      cache.snapshots.set(runId, parsed.snapshot);
+      return parsed.snapshot;
+    } finally {
+      if (inflight.get(runId) === request) inflight.delete(runId);
+    }
+  }
 
-    const manifest = await discoverPersistManifest(
-      version,
-      floors.value,
-      {
-        getRunEvents: getCachedRunEvents,
-        readWorkspaceFile: readCachedFile,
+  async function getManifest(version: SwipeVersion, current: IsCurrent): Promise<PersistManifest> {
+    const saved = cache.manifests.get(version.id);
+    if (saved) return saved;
+    const manifest = await discoverPersistManifest(version, floors.value, {
+      readRunEvents: async request => {
+        if (!current()) return { events: [], minSeq: null, maxSeq: null };
+        const key = encodeURIComponent(request.runId) + ':' + request.beforeSeq;
+        const page = cache.events.get(key);
+        if (page) return page;
+        const result = await host.readRunEvents(request);
+        if (current()) cache.events.set(key, result);
+        return result;
       },
-      [...manualPaths],
-    );
-    const frozen = markRaw(manifest);
-    manifestCache.set(cacheKey, frozen);
-    return frozen;
+      getCachedManifest: id => current() ? cache.manifests.get(id) : undefined,
+      readWorkspaceFile: host.readWorkspaceFile,
+      readSnapshot: runId => getSnapshot(runId, current),
+    }, [...(cache.manualPaths.get(versionContentKey(version)) ?? [])]);
+    if (current()) cache.manifests.set(version.id, markRaw(manifest));
+    return manifest;
   }
 
-  async function loadSingleFile(version: SwipeVersion, path: string): Promise<void> {
-    const myToken = ++fileLoadToken;
-    selectedFilePath.value = path;
+  async function readFile(version: SwipeVersion, manifest: PersistManifest, path: string, current: IsCurrent,
+    explicit: boolean): Promise<ReadWorkspaceFileResult | null | 'unavailable'> {
+    const entry = manifest.byPath.get(path);
+    if (entry?.deletedInTarget) return null;
+    const key = versionContentKey(version) + ':' + path;
+    const pending = cache.pendingCommits.get(version.runId);
+    if (manifest.stateMismatch || (pending && pending !== version.stateId)) {
+      const hash = entry?.sha256;
+      if (!hash) return 'unavailable';
+      return cache.hashes.get(JSON.stringify([hash, path])) ?? 'unavailable';
+    }
+    const saved = cache.files.get(key);
+    if (saved) return saved;
+    const availability = artifact(version.runId).workspace;
+    if (!explicit && (availability === 'suspected_slim' || availability === 'unavailable' || entry?.source === 'events')) {
+      return 'unavailable';
+    }
+    const file = await host.readWorkspaceFile(version.runId, path);
+    if (!current()) return null;
+    if (file) {
+      updateArtifact(version.runId, { workspace: 'available' });
+      cache.files.set(key, file);
+      if (file.sha256) cache.hashes.set(JSON.stringify([file.sha256, path]), file);
+    } else if (entry && entry.source !== 'events') {
+      updateArtifact(version.runId, { workspace: 'unavailable' });
+      return 'unavailable';
+    }
+    return file;
+  }
 
-    const entry = currentManifest.value?.byPath.get(path);
-    if (entry?.deletedInTarget) {
+  function displayFile(path: string, file: ReadWorkspaceFileResult): void {
+    const document = markRaw(markdownEngine.prepareDocument(path, file.text));
+    activeFile.value = { path, status: 'ready', file, document };
+  }
+
+  async function loadSingleFile(version: SwipeVersion, manifest: PersistManifest, path: string, current: IsCurrent,
+    explicit = false): Promise<void> {
+    selectedFilePath.value = path;
+    if (manifest.byPath.get(path)?.deletedInTarget) {
       activeFile.value = { path, status: 'deleted' };
       return;
     }
-
     activeFile.value = { path, status: 'loading' };
-
     try {
-      const file = await readCachedFile(version.runId, path);
-      if (myToken !== fileLoadToken) return;
-      if (!file) {
-        activeFile.value = { path, status: 'missing' };
-        return;
-      }
-      const prepared = markRaw(prepareDocument(path, file.text));
-      activeFile.value = markRaw({
-        path,
-        status: 'ready',
-        file: markRaw(file),
-        document: prepared,
-      });
+      const file = await readFile(version, manifest, path, current, explicit);
+      if (!current()) return;
+      if (file === 'unavailable') activeFile.value = { path, status: 'unavailable' };
+      else if (file) displayFile(path, file);
+      else activeFile.value = { path, status: 'missing' };
     } catch (err) {
-      if (myToken !== fileLoadToken) return;
-      if (isDirectoryError(err)) {
-        activeFile.value = { path, status: 'directory' };
-      } else {
-        activeFile.value = {
-          path,
-          status: 'error',
-          errorMessage: err instanceof Error ? err.message : String(err),
-        };
-      }
+      if (!current()) return;
+      activeFile.value = { path, status: isDirectoryError(err) ? 'directory' : 'error', errorMessage: errorMessage(err) };
     }
   }
 
-  async function loadDiffForCurrentFile(force = false): Promise<void> {
-    const myToken = ++fileLoadToken;
+  async function loadDiffForCurrentFile(current: IsCurrent, explicit = false, force = false): Promise<void> {
     const base = compareBaseVersion.value;
     const target = compareTargetVersion.value;
     const path = selectedFilePath.value;
-
-    if (!base || !target || base.id === target.id) {
-      diffState.value = { status: 'need_pair', baseFile: null, targetFile: null, result: null };
+    const left = compareBaseManifest.value;
+    const right = compareTargetManifest.value;
+    if (!base || !target || !left || !right || base.id === target.id) {
+      diffState.value = emptyDiff('need_pair');
       return;
     }
     if (!path) {
-      diffState.value = { status: 'idle', baseFile: null, targetFile: null, result: null };
+      diffState.value = emptyDiff('idle');
       return;
     }
-
-    diffState.value = { status: 'loading', baseFile: null, targetFile: null, result: null };
-
+    const basePresence = filePresence(left, path);
+    const targetPresence = filePresence(right, path);
+    const state = { ...emptyDiff('loading'), basePresence, targetPresence };
+    if (basePresence === 'unknown' || targetPresence === 'unknown') {
+      diffState.value = { ...state, status: 'unavailable' };
+      return;
+    }
+    diffState.value = state;
     try {
-      const baseManifest = compareBaseManifest.value;
-      const targetManifest = compareTargetManifest.value;
-      const baseEntry = baseManifest?.byPath.get(path);
-      const targetEntry = targetManifest?.byPath.get(path);
-
-      const baseKnownMissing = Boolean(
-        baseManifest && ((!baseManifest.mayBeIncomplete && !baseEntry) || baseEntry?.deletedInTarget),
-      );
-      const targetKnownMissing = Boolean(
-        targetManifest && ((!targetManifest.mayBeIncomplete && !targetEntry) || targetEntry?.deletedInTarget),
-      );
-
       const [baseFile, targetFile] = await Promise.all([
-        baseKnownMissing ? Promise.resolve(null) : readCachedFile(base.runId, path),
-        targetKnownMissing ? Promise.resolve(null) : readCachedFile(target.runId, path),
+        basePresence === 'present' ? readFile(base, left, path, current, explicit) : null,
+        targetPresence === 'present' ? readFile(target, right, path, current, explicit) : null,
       ]);
-      if (myToken !== fileLoadToken) return;
-
-      if (!baseFile && !targetFile) {
-        diffState.value = { status: 'both_missing', baseFile: null, targetFile: null, result: null };
+      if (!current()) return;
+      if (baseFile === 'unavailable' || targetFile === 'unavailable') {
+        diffState.value = { ...state, status: 'unavailable' };
         return;
       }
-
-      // Update crossVersionDiffMap with verified hashes if previously uncertain
-      if (crossVersionDiffMap.value) {
-        const nextMap = new Map(crossVersionDiffMap.value);
-        if (!baseFile && targetFile) {
-          nextMap.set(path, 'added');
-        } else if (baseFile && !targetFile) {
-          nextMap.set(path, 'deleted');
-        } else if (baseFile && targetFile) {
-          nextMap.set(path, baseFile.sha256 === targetFile.sha256 ? 'unchanged' : 'modified');
-        }
-        crossVersionDiffMap.value = markRaw(nextMap);
+      if (!baseFile && !targetFile) {
+        diffState.value = { ...state, status: 'both_missing' };
+        return;
       }
-
-      const result = markRaw(
-        computeLineDiff(baseFile?.text ?? '', targetFile?.text ?? '', { force }),
-      );
-      diffState.value = markRaw({
-        status: 'ready',
-        baseFile: baseFile ? markRaw(baseFile) : null,
-        targetFile: targetFile ? markRaw(targetFile) : null,
-        result,
-      });
+      let status: ComparisonKind;
+      if (!baseFile) status = 'added';
+      else if (!targetFile) status = 'deleted';
+      else {
+        const same = baseFile.sha256 && targetFile.sha256
+          ? baseFile.sha256 === targetFile.sha256 : baseFile.text === targetFile.text;
+        status = same ? 'unchanged' : 'modified';
+      }
+      crossVersionDiffMap.value = new Map(crossVersionDiffMap.value).set(path, status);
+      const result = computeLineDiff(baseFile?.text ?? '', targetFile?.text ?? '', { force });
+      if (basePresence !== targetPresence) result.identical = false;
+      diffState.value = { ...state, status: 'ready', baseFile, targetFile, result };
     } catch (err) {
-      if (myToken !== fileLoadToken) return;
-      diffState.value = {
-        status: 'error',
-        errorMessage: err instanceof Error ? err.message : String(err),
-        baseFile: null,
-        targetFile: null,
-        result: null,
-      };
+      if (current()) diffState.value = { ...state, status: 'error', errorMessage: errorMessage(err) };
     }
   }
 
-  async function refreshCompareManifests(): Promise<void> {
+  async function refreshCompareManifests(current: IsCurrent, explicit = false): Promise<void> {
     const base = compareBaseVersion.value;
     const target = compareTargetVersion.value;
-    if (!base || !target) {
-      compareBaseManifest.value = null;
-      compareTargetManifest.value = null;
-      crossVersionDiffMap.value = null;
+    clearComparison();
+    if (!base || !target || base.id === target.id) {
+      diffState.value = emptyDiff('need_pair');
       return;
     }
     manifestLoading.value = true;
     try {
-      const [baseM, targetM] = await Promise.all([
-        getManifestForVersion(base),
-        getManifestForVersion(target),
-      ]);
-      compareBaseManifest.value = baseM;
-      compareTargetManifest.value = targetM;
-      const statuses = computeCrossVersionFileStatuses(baseM, targetM);
-      const map = new Map<string, FileChangeKind>();
-      for (const item of statuses) {
-        map.set(item.path, item.status);
+      const [left, right] = await Promise.all([getManifest(base, current), getManifest(target, current)]);
+      if (!current()) return;
+      compareBaseManifest.value = left;
+      compareTargetManifest.value = right;
+      currentManifest.value = right;
+      const statuses = computeCrossVersionFileStatuses(left, right);
+      crossVersionDiffMap.value = new Map(statuses.map(item => [item.path, item.status]));
+      if (!selectedFilePath.value || !crossVersionDiffMap.value.has(selectedFilePath.value)) {
+        const changed = statuses.find(item => item.status !== 'unchanged');
+        selectedFilePath.value = changed?.path ?? statuses[0]?.path ?? null;
       }
-      crossVersionDiffMap.value = markRaw(map);
-
-      // Ensure a valid selected file path
-      const allKnown = new Set(statuses.map((s) => s.path));
-      if (!selectedFilePath.value || !allKnown.has(selectedFilePath.value)) {
-        const firstChanged = statuses.find((s) => s.status !== 'unchanged');
-        selectedFilePath.value = firstChanged?.path ?? pickDefaultFile(targetM.files) ?? statuses[0]?.path ?? null;
-      }
+      await loadDiffForCurrentFile(current, explicit);
     } finally {
-      manifestLoading.value = false;
+      if (current()) manifestLoading.value = false;
     }
+  }
+
+  function beginSelection(): IsCurrent {
+    manifestLoading.value = false;
+    return guard.begin('selection');
   }
 
   async function selectVersion(versionId: string): Promise<void> {
     const version = findVersionById(floors.value, versionId);
-    if (!version) return;
-
+    if (!version || !guard.active) return;
+    const current = beginSelection();
     selectedVersionId.value = version.id;
-    if (version.id === latestStableVersionId.value) {
-      hasNewVersionNotice.value = false;
-    }
-
+    workspace.value = artifact(version.runId).workspace;
+    currentManifest.value = null;
+    activeFile.value = { path: '', status: 'idle' };
+    if (version.id === latestStableVersionId.value) hasNewVersionNotice.value = false;
     if (viewMode.value === 'diff') {
-      // Clicking a version in diff mode updates target (preserving base unless equal)
       compareTargetId.value = version.id;
-      if (compareBaseId.value === version.id) {
-        const parent = findParentVersion(version, floors.value, stateIndex.value);
-        compareBaseId.value = parent?.id ?? null;
-      }
-      await refreshCompareManifests();
-      await loadDiffForCurrentFile(false);
+      if (compareBaseId.value === version.id) compareBaseId.value = selectedParentVersion.value?.id ?? null;
+      await refreshCompareManifests(current);
       return;
     }
-
     manifestLoading.value = true;
     try {
-      const manifest = await getManifestForVersion(version);
+      const manifest = await getManifest(version, current);
+      if (!current()) return;
       currentManifest.value = manifest;
-      const nextPath = pickDefaultFile(manifest.files, selectedFilePath.value);
-      if (nextPath) {
-        await loadSingleFile(version, nextPath);
-      } else {
-        selectedFilePath.value = null;
-        activeFile.value = { path: '', status: 'idle' };
-      }
+      const path = pickDefaultFile(manifest.files, selectedFilePath.value);
+      selectedFilePath.value = path;
+      if (path) await loadSingleFile(version, manifest, path, current);
+      else if (manifest.stateMismatch) activeFile.value = { path: '', status: 'unavailable' };
     } finally {
-      manifestLoading.value = false;
+      if (current()) manifestLoading.value = false;
     }
   }
 
-  async function selectFile(path: string): Promise<void> {
+  async function selectFile(raw: string): Promise<void> {
+    const path = normalizePersistPath(raw);
+    const version = selectedVersion.value;
+    if (!path || !version || !guard.active) return;
+    const current = beginSelection();
     selectedFilePath.value = path;
     mobileTab.value = 'content';
     if (viewMode.value === 'diff') {
-      await loadDiffForCurrentFile(false);
+      if (!compareBaseManifest.value || !compareTargetManifest.value) await refreshCompareManifests(current, true);
+      else await loadDiffForCurrentFile(current, true);
       return;
     }
-    const version = selectedVersion.value;
-    if (version) {
-      await loadSingleFile(version, path);
-    }
+    const manifest = currentManifest.value ?? await getManifest(version, current);
+    if (!current()) return;
+    currentManifest.value = manifest;
+    await loadSingleFile(version, manifest, path, current, true);
   }
 
   async function setViewMode(mode: ReaderViewMode): Promise<void> {
-    const prev = viewMode.value;
+    if (!guard.active || viewMode.value === mode) return;
+    const previous = viewMode.value;
     viewMode.value = mode;
     if (mode === 'diff') {
-      if (!compareTargetId.value && selectedVersionId.value) {
-        compareTargetId.value = selectedVersionId.value;
+      const target = selectedVersionId.value;
+      if (compareTargetId.value !== target || !compareBaseId.value || compareBaseId.value === target) {
+        compareBaseId.value = selectedParentVersion.value?.id ?? null;
       }
-      if (!compareBaseId.value && compareTargetVersion.value) {
-        const parent = findParentVersion(compareTargetVersion.value, floors.value, stateIndex.value);
-        if (parent) {
-          compareBaseId.value = parent.id;
-        } else {
-          const fallback = allVersions.value.find((v) => v.id !== compareTargetId.value);
-          compareBaseId.value = fallback?.id ?? null;
-        }
-      }
-      await refreshCompareManifests();
-      await loadDiffForCurrentFile(false);
-    } else if (prev === 'diff') {
-      const target = selectedVersion.value ?? compareTargetVersion.value;
-      if (target) {
-        selectedVersionId.value = target.id;
-        const manifest = await getManifestForVersion(target);
-        currentManifest.value = manifest;
-        const nextPath = pickDefaultFile(manifest.files, selectedFilePath.value);
-        if (nextPath) {
-          await loadSingleFile(target, nextPath);
-        }
-      }
+      compareTargetId.value = target;
+      await refreshCompareManifests(beginSelection());
+    } else if (previous === 'diff' && selectedVersionId.value) {
+      clearComparison();
+      await selectVersion(selectedVersionId.value);
     }
   }
 
@@ -568,35 +652,33 @@ export function createReaderController(
     void settings.update({ showToc: showToc.value });
   }
 
-  async function compareWithParent(versionId?: string): Promise<void> {
-    const target = findVersionById(floors.value, versionId ?? selectedVersionId.value);
-    if (!target) return;
-    selectedVersionId.value = target.id;
-    compareTargetId.value = target.id;
-    const parent = findParentVersion(target, floors.value, stateIndex.value);
-    if (parent) {
-      compareBaseId.value = parent.id;
-    } else {
-      // Fallback to nearest earlier floor's active version
-      const earlier = floors.value.find((f) => f.messageIndex < target.messageIndex && f.activeVersion);
-      compareBaseId.value = earlier?.activeVersion?.id ?? null;
+  async function compareWithParent(versionId = selectedVersionId.value): Promise<void> {
+    const target = findVersionById(floors.value, versionId);
+    if (!target || !guard.active) return;
+    const current = beginSelection();
+    const result = await ensureParent(target, current);
+    if (!current()) return;
+    if (result.kind !== 'found') {
+      const key = result.kind === 'root' ? 'versions.noParent' :
+        result.kind === 'not_loaded' ? 'versions.parentNotLoaded' : 'versions.parentUnavailable';
+      showToast(t(key));
+      return;
     }
-    viewMode.value = 'diff';
-    await refreshCompareManifests();
-    await loadDiffForCurrentFile(false);
+    await setComparePair(result.version.id, target.id);
   }
 
   async function setComparePair(baseId: string | null, targetId: string | null): Promise<void> {
+    if (!guard.active) return;
+    const current = beginSelection();
     compareBaseId.value = baseId;
     compareTargetId.value = targetId;
     if (targetId) {
       selectedVersionId.value = targetId;
+      currentManifest.value = null;
+      workspace.value = selectedVersion.value ? artifact(selectedVersion.value.runId).workspace : 'unknown';
     }
-    if (viewMode.value !== 'diff') {
-      viewMode.value = 'diff';
-    }
-    await refreshCompareManifests();
-    await loadDiffForCurrentFile(false);
+    viewMode.value = 'diff';
+    await refreshCompareManifests(current);
   }
 
   async function swapCompareVersions(): Promise<void> {
@@ -608,52 +690,56 @@ export function createReaderController(
   }
 
   async function forceComputeDiff(): Promise<void> {
-    await loadDiffForCurrentFile(true);
+    if (guard.active) await loadDiffForCurrentFile(beginSelection(), true, true);
   }
 
-  async function openManualPath(rawPath: string): Promise<boolean> {
-    const normalized = normalizePersistPath(rawPath);
-    if (!normalized) return false;
-
-    manualPaths.add(normalized);
-    if (viewMode.value === 'diff') {
-      await refreshCompareManifests();
-      selectedFilePath.value = normalized;
-      await loadDiffForCurrentFile(false);
-      mobileTab.value = 'content';
-      return true;
-    }
-
+  async function openPath(path: string | null, fragment?: string): Promise<OpenPathResult> {
+    if (!path) return { kind: 'invalid' };
     const version = selectedVersion.value;
-    if (!version) return false;
-    manifestLoading.value = true;
+    if (!version || !guard.active) return { kind: 'cancelled' };
+    const current = beginSelection();
     try {
-      currentManifest.value = await getManifestForVersion(version);
-    } finally {
-      manifestLoading.value = false;
+      let manifest = currentManifest.value ?? await getManifest(version, current);
+      if (!current()) return { kind: 'cancelled' };
+      if (manifest.files.some(entry => !entry.deletedInTarget && entry.path.startsWith(path + '/'))) {
+        return { kind: 'directory' };
+      }
+      const file = await readFile(version, manifest, path, current, true);
+      if (!current()) return { kind: 'cancelled' };
+      if (file === 'unavailable') return { kind: 'unavailable' };
+      if (!file) return { kind: 'missing' };
+      const entry = manifest.byPath.get(path);
+      if (!entry || entry.source === 'events') {
+        const key = versionContentKey(version);
+        const paths = cache.manualPaths.get(key) ?? new Set<string>();
+        paths.add(path);
+        cache.manualPaths.set(key, paths);
+        cache.manifests.delete(version.id);
+        manifest = await getManifest(version, current);
+        if (!current()) return { kind: 'cancelled' };
+      }
+      currentManifest.value = manifest;
+      selectedFilePath.value = path;
+      mobileTab.value = 'content';
+      if (viewMode.value === 'diff') {
+        await refreshCompareManifests(current, true);
+        if (!current()) return { kind: 'cancelled' };
+      } else {
+        displayFile(path, file);
+      }
+      return fragment === undefined ? { kind: 'opened', path } : { kind: 'opened', path, fragment };
+    } catch (err) {
+      if (!current()) return { kind: 'cancelled' };
+      return isDirectoryError(err) ? { kind: 'directory' } : { kind: 'error', message: errorMessage(err) };
     }
-    await selectFile(normalized);
-    return true;
   }
 
-  async function navigateInternalLink(targetPath: string): Promise<boolean> {
-    const normalized = normalizePersistPath(targetPath);
-    if (!normalized) return false;
+  function openManualPath(raw: string): Promise<OpenPathResult> {
+    return openPath(normalizeManualPersistInput(raw));
+  }
 
-    const version = selectedVersion.value;
-    if (!version) return false;
-
-    const probe = await readCachedFile(version.runId, normalized).catch(() => null);
-    if (!probe) {
-      return false;
-    }
-
-    if (!currentManifest.value?.byPath.has(normalized)) {
-      manualPaths.add(normalized);
-      currentManifest.value = await getManifestForVersion(version);
-    }
-    await selectFile(normalized);
-    return true;
+  function navigateInternalLink(path: string, fragment?: string): Promise<OpenPathResult> {
+    return openPath(normalizePersistPath(path), fragment);
   }
 
   function renderChunkHtml(chunkIndex: number): string {
@@ -663,13 +749,14 @@ export function createReaderController(
     if (!chunk) return '';
 
     const mode = state.document.isMarkdown ? settings.state.markdownRenderer : 'plain';
-    const cacheKey = `${state.file.sha256 || state.path}::${state.path}::${mode}::${chunkIndex}`;
-    const cached = renderedChunkCache.get(cacheKey);
+    const cacheKey = mode + ':' + chunkIndex;
+    const chunks = cache.renderedChunks.get(state.document) ?? new Map<string, string>();
+    const cached = chunks.get(cacheKey);
     if (cached !== undefined) return cached;
 
     let html = '';
     if (!state.document.isMarkdown) {
-      html = renderPlainCodeChunk(
+      html = markdownEngine.renderPlainCodeChunk(
         chunk.text,
         state.document.language,
         host.sanitizeHtml,
@@ -678,37 +765,65 @@ export function createReaderController(
     } else if (settings.state.markdownRenderer === 'legacy') {
       html = host.formatLegacyMarkdown(chunk.text);
     } else {
-      html = renderGfmChunk(chunk.text, {
+      const opts = {
         currentFilePath: state.path,
         headingIds: chunk.headingIds,
         sanitizeHtml: host.sanitizeHtml,
         highlightCode: host.highlightCode,
-      });
+      };
+      const prepared = markdownEngine as {
+        renderPreparedChunk?: (part: PreparedDocument['chunks'][number], options: typeof opts) => string;
+      };
+      html = prepared.renderPreparedChunk?.(chunk, opts) ?? markdownEngine.renderGfmChunk(chunk.text, opts);
     }
-
-    renderedChunkCache.set(cacheKey, html);
+    chunks.set(cacheKey, html);
+    cache.renderedChunks.set(state.document, chunks);
     return html;
   }
 
-  function subscribeToActiveRun(runId: string): void {
+  async function subscribeToActiveRun(runId: string, current: IsCurrent): Promise<void> {
     if (subscribedRunId === runId) return;
     clearRunSubscription();
+    const page = await host.readRunEvents({ runId, beforeSeq: Number.MAX_SAFE_INTEGER, limit: 1 });
+    if (!current()) return;
+    const revision = subscriptionRevision;
     subscribedRunId = runId;
-    activeRunSub = host.subscribeRun(runId, (evt) => {
-      if (
-        evt.type === 'run_completed' ||
-        evt.type === 'persistent_state_metadata_updated' ||
-        evt.type === 'run_failed' ||
-        evt.type === 'run_cancelled' ||
-        evt.type === 'run_partial_success'
-      ) {
+    const unsubscribe = host.subscribeRun(runId, event => {
+      if (!guard.active || revision !== subscriptionRevision || subscribedRunId !== runId) return;
+      if (event.type === 'persistent_changes_committed') {
+        const stateId = event.payload?.stateId;
+        if (typeof stateId !== 'string' || !stateId || stateId === cache.runStates.get(runId)) return;
+        // A commit can reach the subscriber before chat metadata or the event page catches up.
+        cache.pendingCommits.set(runId, stateId);
+        invalidateRun(runId);
+        const affectsDiff = viewMode.value === 'diff' && compareBaseVersion.value?.runId === runId;
+        if (selectedVersion.value?.runId === runId || affectsDiff) {
+          beginSelection();
+          currentManifest.value = null;
+          activeFile.value = { path: selectedFilePath.value ?? '', status: 'unavailable' };
+          clearComparison();
+          if (viewMode.value === 'diff') diffState.value = emptyDiff('unavailable');
+        }
+        scheduleBackgroundRefresh();
+        return;
+      }
+      if (['run_completed', 'persistent_state_metadata_updated', 'run_failed', 'run_cancelled', 'run_partial_success']
+        .includes(event.type)) {
         clearRunSubscription();
+        invalidateRun(runId);
         scheduleBackgroundRefresh();
       }
-    });
+    }, { afterSeq: page.maxSeq ?? 0 });
+    if (revision !== subscriptionRevision) {
+      void unsubscribe?.();
+      return;
+    }
+    activeRunSub = unsubscribe;
+    if (!unsubscribe) clearRunSubscription();
   }
 
   function scheduleBackgroundRefresh(): void {
+    if (!guard.active) return;
     if (refreshDebounceTimer !== null) {
       clearTimeout(refreshDebounceTimer);
     }
@@ -723,187 +838,202 @@ export function createReaderController(
     }, 350);
   }
 
+  async function updateRunning(chatRef: ChatRef | null, stableChatId: string | null, current: IsCurrent): Promise<void> {
+    const runs = await host.listRuns({
+      chatRef: chatRef ?? undefined, stableChatId: stableChatId ?? undefined,
+      statuses: ACTIVE_AGENT_RUN_STATUSES, limit: 5,
+    });
+    if (!current()) return;
+    activeRunIds = new Set(runs.map(run => run.runId));
+    isAgentRunning.value = runs.length > 0;
+    if (runs[0]) await subscribeToActiveRun(runs[0].runId, current);
+    else clearRunSubscription();
+  }
+
   async function refreshRunningStatusOnly(): Promise<void> {
-    if (!host.isAvailable()) return;
+    if (!guard.active || !host.isAvailable()) return;
+    const current = guard.begin('running');
     try {
       const { chatRef, stableChatId } = await host.getCurrentChatKey();
+      if (!current()) return;
       if (!chatRef && !stableChatId) {
         isAgentRunning.value = false;
+        clearRunSubscription();
         return;
       }
-      const activeRuns = await host.listRuns({
-        chatRef: chatRef ?? undefined,
-        stableChatId: stableChatId ?? undefined,
-        statuses: ACTIVE_AGENT_RUN_STATUSES,
-        limit: 3,
-      });
-      isAgentRunning.value = activeRuns.length > 0;
-      if (activeRuns[0]) {
-        subscribeToActiveRun(activeRuns[0].runId);
-      } else {
-        clearRunSubscription();
-      }
+      await updateRunning(chatRef, stableChatId, current);
     } catch {
-      // Ignore background probe errors
+      // A transient polling error should preserve the last confirmed run status.
     }
   }
 
-  async function refresh(options?: { jumpToLatest?: boolean }): Promise<void> {
-    const myToken = ++loadToken;
+  function reportHistoryError(error: unknown): void {
+    const destination = floors.value.length ? refreshError : globalError;
+    destination.value = errorMessage(error);
+  }
+
+  function rematch(version: SwipeVersion | null, versions: SwipeVersion[]): SwipeVersion | null {
+    if (!version) return null;
+    const key = versionContentKey(version);
+    return versions.find(item => item.id === version.id) ?? versions.find(item => versionContentKey(item) === key) ?? null;
+  }
+
+  async function refresh(options: RefreshOptions = {}): Promise<void> {
+    if (!guard.active) return;
+    let current = guard.begin('history');
+    loadingEarlier.value = false;
     hostAvailable.value = host.isAvailable();
     if (!hostAvailable.value) {
-      hasChat.value = false;
+      resetChatState();
       return;
     }
-
     loading.value = true;
-    globalError.value = null;
-
+    globalError.value = refreshError.value = null;
     try {
       const { chatRef, stableChatId, handle } = await host.getCurrentChatKey();
-      if (myToken !== loadToken) return;
-
+      if (!current()) return;
       if (!handle) {
-        hasChat.value = false;
-        currentChatSig = '';
-        currentChatHandle = null;
         resetChatState();
         return;
       }
-
+      const signature = chatRefSignature(chatRef, stableChatId);
+      if (currentChatSig && signature !== currentChatSig) {
+        resetChatState();
+        current = guard.begin('history');
+        loading.value = true;
+      }
+      currentChatSig = signature;
       hasChat.value = true;
-      currentChatHandle = handle;
-
-      const sig = chatRefSignature(chatRef, stableChatId);
-      const isSameChat = sig === currentChatSig && currentChatSig !== '';
-      const prevLatestId = isSameChat ? latestStableVersionId.value : null;
-      const wasViewingLatest =
-        isSameChat &&
-        viewMode.value !== 'diff' &&
-        Boolean(prevLatestId && selectedVersionId.value === prevLatestId);
-
-      if (!isSameChat) {
-        currentChatSig = sig;
-        resetChatState();
-      }
-
-      // Check active running Agent runs
-      let activeRunIds = new Set<string>();
-      try {
-        const activeRuns = await host.listRuns({
-          chatRef: chatRef ?? undefined,
-          stableChatId: stableChatId ?? undefined,
-          statuses: ACTIVE_AGENT_RUN_STATUSES,
-          limit: 5,
-        });
-        activeRunIds = new Set(activeRuns.map((r) => r.runId));
-        isAgentRunning.value = activeRuns.length > 0;
-        if (activeRuns[0]) {
-          subscribeToActiveRun(activeRuns[0].runId);
-        } else {
-          clearRunSubscription();
-        }
-      } catch {
-        isAgentRunning.value = false;
-      }
-
-      // Load tail pages until we gather enough persisted floors
-      const targetFloorCount = settings.state.defaultFloorLimit;
-      let collected: FloorEntry[] = isSameChat ? floors.value : [];
+      await updateRunning(chatRef, stableChatId, guard.begin('running')).catch(() => {});
+      if (!current()) return;
       let page = await host.readHistoryTail(handle, HISTORY_PAGE_SIZE);
-      if (myToken !== loadToken) return;
-
-      collected = mergeFloorsDescending(collected, extractFloorsFromMessages(page.messages, page.startIndex));
-      let cursorPage = page;
-      let pagesFetched = 1;
-
-      while (
-        collected.length < targetFloorCount &&
-        cursorPage.hasMoreBefore &&
-        pagesFetched < MAX_INITIAL_HISTORY_PAGES
-      ) {
-        cursorPage = await host.readHistoryBefore(handle, cursorPage, HISTORY_PAGE_SIZE);
-        if (myToken !== loadToken) return;
-        collected = mergeFloorsDescending(
-          collected,
-          extractFloorsFromMessages(cursorPage.messages, cursorPage.startIndex),
-        );
-        pagesFetched++;
+      if (!current()) return;
+      let collected = extractFloorsFromMessages(page.messages, page.startIndex);
+      let pages = 1;
+      const windowPages = options.resetWindow ? 1 : loadedPages;
+      const pinned = [selectedVersion.value, compareBaseVersion.value, compareTargetVersion.value];
+      const oldestIndex = options.resetWindow || options.jumpToLatest ? undefined :
+        Math.min(...pinned.map(version => version?.messageIndex ?? Infinity));
+      while (page.hasMoreBefore && (pages < windowPages ||
+        (oldestIndex !== undefined && page.startIndex > oldestIndex) ||
+        (pages < MAX_INITIAL_HISTORY_PAGES && collected.length < settings.state.defaultFloorLimit))) {
+        const previous = await host.readHistoryBefore(handle, page, HISTORY_PAGE_SIZE);
+        if (!current()) return;
+        if (previous.startIndex >= page.startIndex) break;
+        page = previous;
+        collected = mergeFloorsDescending(collected, extractFloorsFromMessages(page.messages, page.startIndex));
+        pages++;
       }
-
-      if (!oldestLoadedPage || cursorPage.startIndex < oldestLoadedPage.startIndex) {
-        oldestLoadedPage = cursorPage;
+      const previousLatest = findVersionById(floors.value, latestStableVersionId.value);
+      const previousSelection = selectedVersion.value;
+      const previousBase = compareBaseVersion.value;
+      const previousTarget = compareTargetVersion.value;
+      const wasFollowing = viewMode.value !== 'diff' && previousLatest && previousLatest.id === previousSelection?.id;
+      const oldVersions = allVersions.value;
+      const nextVersions = collected.flatMap(floor => floor.swipes);
+      trackRunStates(nextVersions);
+      if (options.force) {
+        cache.events.clear();
+        cache.files.clear();
+        cache.artifacts.clear();
+        cache.snapshots.clear();
+        cache.snapshotInflight.clear();
       }
-      hasMoreHistory.value = Boolean(oldestLoadedPage?.hasMoreBefore);
+      if (options.force || oldVersions.length !== nextVersions.length || nextVersions.some((version, i) =>
+        version.id !== oldVersions[i].id || version.baseStateId !== oldVersions[i].baseStateId)) {
+        cache.manifests.clear();
+      }
+      currentChatHandle = handle;
+      oldestLoadedPage = page;
+      loadedPages = pages;
+      hasMoreHistory.value = page.hasMoreBefore;
       floors.value = markRaw(collected);
-
-      const newLatest = pickLatestStableVersion(collected, activeRunIds);
-      latestStableVersionId.value = newLatest?.id ?? null;
-
-      if (!newLatest) {
-        selectedVersionId.value = null;
-        currentManifest.value = null;
-        activeFile.value = { path: '', status: 'idle' };
+      const latest = pickLatestStableVersion(collected, activeRunIds);
+      latestStableVersionId.value = latest?.id ?? null;
+      if (!latest) {
+        clearSelection();
         return;
       }
-
-      const hasNewerCommitted = Boolean(isSameChat && prevLatestId && newLatest.id !== prevLatestId);
-
-      if (options?.jumpToLatest || !selectedVersionId.value || !findVersionById(collected, selectedVersionId.value)) {
-        hasNewVersionNotice.value = false;
-        await selectVersion(newLatest.id);
-      } else if (hasNewerCommitted) {
-        if (wasViewingLatest) {
-          // User was following latest stable version -> auto-advance smoothly
-          hasNewVersionNotice.value = false;
-          await selectVersion(newLatest.id);
-        } else {
-          // User is inspecting an older floor or comparing -> show non-intrusive notice banner
-          hasNewVersionNotice.value = true;
-        }
-      } else if (viewMode.value === 'diff') {
-        await refreshCompareManifests();
-        await loadDiffForCurrentFile(false);
-      } else if (selectedVersion.value && !currentManifest.value) {
-        await selectVersion(selectedVersion.value.id);
+      const changed = previousLatest && versionContentKey(latest) !== versionContentKey(previousLatest);
+      const retained = rematch(previousSelection, nextVersions);
+      const advance = options.jumpToLatest || !retained || activeRunIds.has(retained.runId) || (wasFollowing && changed);
+      const selected = advance ? latest : retained;
+      if (changed) hasNewVersionNotice.value = selected.id !== latest.id;
+      compareBaseId.value = rematch(previousBase, nextVersions)?.id ?? null;
+      compareTargetId.value = rematch(previousTarget, nextVersions)?.id ?? null;
+      if (viewMode.value === 'diff' || selected.id !== selectedVersionId.value || !currentManifest.value ||
+          !cache.manifests.has(selected.id)) {
+        await selectVersion(selected.id);
       }
     } catch (err) {
-      if (myToken !== loadToken) return;
-      globalError.value = err instanceof Error ? err.message : String(err);
+      if (current()) reportHistoryError(err);
     } finally {
-      if (myToken === loadToken) {
-        loading.value = false;
+      if (current()) loading.value = false;
+    }
+  }
+
+  async function extendWindow(target?: SwipeVersion, selectionCurrent?: IsCurrent): Promise<IsCurrent | null> {
+    const handle = currentChatHandle;
+    if (!guard.active || loading.value || !handle || !oldestLoadedPage?.hasMoreBefore) return null;
+    const historyCurrent = guard.begin('history');
+    loadingEarlier.value = true;
+    globalError.value = refreshError.value = null;
+    try {
+      let page = oldestLoadedPage;
+      let merged = floors.value;
+      let pages = 0;
+      while (page.hasMoreBefore && pages < 3) {
+        const previous = await host.readHistoryBefore(handle, page, HISTORY_PAGE_SIZE);
+        if (!historyCurrent() || (selectionCurrent && !selectionCurrent())) return null;
+        if (previous.startIndex >= page.startIndex) break;
+        page = previous;
+        pages++;
+        merged = mergeFloorsDescending(merged, extractFloorsFromMessages(page.messages, page.startIndex));
+        if (target ? findParentVersion(target, merged) : merged.length - floors.value.length >= 5) break;
       }
+      oldestLoadedPage = page;
+      loadedPages += pages;
+      hasMoreHistory.value = page.hasMoreBefore;
+      floors.value = markRaw(merged);
+      trackRunStates(allVersions.value);
+      cache.manifests.clear();
+      latestStableVersionId.value = pickLatestStableVersion(merged, activeRunIds)?.id ?? null;
+      return historyCurrent;
+    } catch (err) {
+      if (historyCurrent() && (!selectionCurrent || selectionCurrent())) reportHistoryError(err);
+      return null;
+    } finally {
+      if (historyCurrent()) loadingEarlier.value = false;
     }
   }
 
   async function loadEarlierFloors(): Promise<void> {
-    if (loadingEarlier.value || !currentChatHandle || !oldestLoadedPage?.hasMoreBefore) {
-      return;
-    }
-    loadingEarlier.value = true;
-    try {
-      let page = oldestLoadedPage;
-      let added = 0;
-      let merged = floors.value;
+    if (loadingEarlier.value) return;
+    const extended = await extendWindow();
+    if (!extended || !extended()) return;
+    const selected = selectedVersionId.value ?? latestStableVersionId.value;
+    if (selected) await selectVersion(selected);
+  }
 
-      // Step backward up to 3 pages or until we find at least 5 more persisted floors
-      for (let step = 0; step < 3 && page.hasMoreBefore && added < 5; step++) {
-        page = await host.readHistoryBefore(currentChatHandle, page, HISTORY_PAGE_SIZE);
-        const extracted = extractFloorsFromMessages(page.messages, page.startIndex);
-        const beforeCount = merged.length;
-        merged = mergeFloorsDescending(merged, extracted);
-        added += merged.length - beforeCount;
-      }
-
-      oldestLoadedPage = page;
-      hasMoreHistory.value = Boolean(page.hasMoreBefore);
-      floors.value = markRaw(merged);
-    } catch (err) {
-      globalError.value = err instanceof Error ? err.message : String(err);
-    } finally {
-      loadingEarlier.value = false;
+  async function ensureParent(target: SwipeVersion, current: IsCurrent): Promise<ParentResolution> {
+    const resolution = resolveParent(target);
+    if (resolution.kind !== 'not_loaded') return resolution;
+    const extended = await extendWindow(target, current);
+    if (!current()) return { kind: 'unavailable' };
+    if (extended?.() && selectedVersion.value?.id === target.id) {
+      const manifest = await getManifest(target, current);
+      if (!current()) return { kind: 'unavailable' };
+      currentManifest.value = manifest;
     }
+    return resolveParent(target);
+  }
+
+  async function loadParentVersion(versionId = selectedVersionId.value): Promise<ParentResolution> {
+    const target = findVersionById(floors.value, versionId);
+    if (!target || !guard.active) return { kind: 'unavailable' };
+    const resolution = resolveParent(target);
+    if (resolution.kind !== 'not_loaded') return resolution;
+    return ensureParent(target, beginSelection());
   }
 
   async function switchToLatestVersion(): Promise<void> {
@@ -923,6 +1053,7 @@ export function createReaderController(
   }
 
   async function open(): Promise<void> {
+    if (!guard.active) return;
     isOpen.value = true;
     await refresh();
   }
@@ -942,7 +1073,7 @@ export function createReaderController(
   // Subscribe to SillyTavern host lifecycle events
   const unsubscribeHostEvents = host.subscribeHostEvents({
     onChatChanged: () => {
-      currentChatSig = '';
+      if (!guard.active) return;
       resetChatState();
       if (isOpen.value) {
         void refresh({ jumpToLatest: true });
@@ -951,7 +1082,6 @@ export function createReaderController(
       }
     },
     onGenerationStarted: () => {
-      isAgentRunning.value = true;
       void refreshRunningStatusOnly();
     },
     onGenerationEnded: () => {
@@ -963,14 +1093,15 @@ export function createReaderController(
   });
 
   function dispose(): void {
+    if (!guard.active) return;
+    guard.dispose();
+    isOpen.value = false;
     unsubscribeHostEvents();
-    clearRunSubscription();
-    if (toastTimer !== null) clearTimeout(toastTimer);
-    if (refreshDebounceTimer !== null) clearTimeout(refreshDebounceTimer);
     resetChatState();
   }
 
   return {
+    chatEpoch,
     isOpen,
     hostAvailable,
     hasChat,
@@ -980,6 +1111,10 @@ export function createReaderController(
     isAgentRunning,
     hasNewVersionNotice,
     globalError,
+    refreshError,
+    workspaceAvailability,
+    parentResolution,
+    loadParentVersion,
     toastMessage,
     viewMode,
     diffLayout,
