@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { computed, inject, ref } from 'vue';
 import {
   READER_THEMES,
   type DiffLayoutMode,
@@ -10,6 +10,7 @@ import {
 } from '../host/settings-store';
 import { useI18n } from '../i18n';
 import type { MessageKey } from '../i18n/types';
+import { RECALL_UI_KEY } from '../recall/contracts';
 import type { ReaderController } from '../state/reader-controller';
 
 const props = defineProps<{
@@ -18,7 +19,28 @@ const props = defineProps<{
 }>();
 
 const { t } = useI18n();
+const recallUi = inject(RECALL_UI_KEY, null);
 const expanded = ref(false);
+
+const recallIndexSummary = computed(() => {
+  const stats = recallUi?.indexStats.value;
+  if (!stats) return t('recall.panelIndexEmpty');
+  return t('recall.panelIndexSummary', {
+    indexed: stats.indexedUnique,
+    total: stats.uniqueEntries,
+  });
+});
+
+function onToggleRecallEnabled(e: Event) {
+  if (!recallUi) return;
+  const checked = (e.target as HTMLInputElement).checked;
+  void recallUi.updateSettings({ enabled: checked });
+}
+
+function onOpenRecallConsole() {
+  if (!recallUi) return;
+  void recallUi.openConsole();
+}
 
 function themeName(id: ReaderThemeId): string {
   return t(`appearance.theme.${id}` as MessageKey);
@@ -170,6 +192,48 @@ function onFloorLimitChange(e: Event) {
           :value="settings.state.defaultFloorLimit"
           @change="onFloorLimitChange"
         />
+      </div>
+
+      <div v-if="recallUi" class="ttpr-recall-settings-section">
+        <div class="ttpr-recall-panel-head">
+          <strong class="ttpr-recall-panel-title">{{ t('recall.panelTitle') }}</strong>
+          <span
+            class="ttpr-recall-panel-badge"
+            :class="recallUi.toolRegistered.value ? 'is-ready' : 'is-off'"
+          >
+            {{
+              recallUi.toolRegistered.value
+                ? t('recall.panelToolReady')
+                : t('recall.panelToolOff')
+            }}
+          </span>
+        </div>
+
+        <label class="ttpr-setting-check">
+          <input
+            type="checkbox"
+            class="ttpr-recall-master-toggle"
+            :checked="recallUi.settings.enabled"
+            @change="onToggleRecallEnabled"
+          />
+          <span>{{ t('recall.panelEnable') }}</span>
+        </label>
+
+        <div class="ttpr-setting-hint ttpr-recall-panel-coverage">
+          {{ recallIndexSummary }}
+        </div>
+
+        <div class="ttpr-setting-row">
+          <button
+            type="button"
+            class="menu_button ttpr-settings-open-btn ttpr-settings-recall-btn"
+            @click="onOpenRecallConsole"
+          >
+            {{ t('recall.openConsole') }}
+          </button>
+        </div>
+
+        <div class="ttpr-setting-hint">{{ t('recall.panelHint') }}</div>
       </div>
 
       <div class="ttpr-setting-hint ttpr-setting-storage-note">

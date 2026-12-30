@@ -2475,3 +2475,1167 @@
   padding-top: 6px;
   border-top: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.12));
 }
+
+#tt-persist-reader-settings-root .ttpr-recall-settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.14));
+  background: rgba(127, 127, 127, 0.06);
+}
+
+#tt-persist-reader-settings-root .ttpr-recall-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+#tt-persist-reader-settings-root .ttpr-recall-panel-title {
+  font-size: 0.95em;
+}
+
+#tt-persist-reader-settings-root .ttpr-recall-panel-badge {
+  font-size: 0.78em;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  opacity: 0.85;
+}
+
+#tt-persist-reader-settings-root .ttpr-recall-panel-badge.is-ready {
+  color: #4ea86d;
+}
+
+#tt-persist-reader-settings-root .ttpr-recall-panel-badge.is-off {
+  opacity: 0.6;
+}
+
+/* ==========================================================================
+   Memory Recall & Debug Console (v0.3.0)
+   Built exclusively on the 5-theme CSS custom properties above.
+   ========================================================================== */
+
+#tt-persist-reader-root .ttpr-seg-recall-btn.is-active {
+  color: var(--ttpr-accent);
+}
+
+#tt-persist-reader-root .ttpr-recall-console {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--ttpr-canvas);
+  color: var(--ttpr-text);
+}
+
+#tt-persist-reader-root .ttpr-recall-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--ttpr-border-subtle);
+  background: var(--ttpr-rail-files);
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+#tt-persist-reader-root .ttpr-recall-topbar-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+#tt-persist-reader-root .ttpr-recall-heading {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--ttpr-heading);
+  line-height: 1.25;
+}
+
+#tt-persist-reader-root .ttpr-recall-subheading {
+  font-size: 11.5px;
+  color: var(--ttpr-text-muted);
+}
+
+#tt-persist-reader-root .ttpr-recall-tabs {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--ttpr-pill-track);
+  gap: 3px;
+}
+
+#tt-persist-reader-root .ttpr-recall-tab-btn {
+  border: none;
+  background: transparent;
+  color: var(--ttpr-text-secondary);
+  padding: 5px 12px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  transition: background 0.14s var(--ttpr-ease), color 0.14s var(--ttpr-ease);
+}
+
+#tt-persist-reader-root .ttpr-recall-tab-btn:hover {
+  color: var(--ttpr-heading);
+}
+
+#tt-persist-reader-root .ttpr-recall-tab-btn.is-active {
+  background: var(--ttpr-elevated);
+  color: var(--ttpr-accent);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+}
+
+#tt-persist-reader-root .ttpr-recall-content {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+#tt-persist-reader-root .ttpr-recall-settings-scroll,
+#tt-persist-reader-root .ttpr-recall-sandbox-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 18px 22px 32px;
+}
+
+#tt-persist-reader-root .ttpr-recall-settings-inner,
+#tt-persist-reader-root .ttpr-recall-sandbox-inner {
+  max-width: 1040px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+#tt-persist-reader-root .ttpr-recall-card {
+  background: var(--ttpr-elevated);
+  border: 1px solid var(--ttpr-border-subtle);
+  border-radius: var(--ttpr-radius-md);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+#tt-persist-reader-root .ttpr-recall-error-card {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  background: var(--ttpr-del-bg);
+  border-color: color-mix(in srgb, var(--ttpr-del) 35%, transparent);
+  color: var(--ttpr-del);
+  font-size: 12.5px;
+}
+
+#tt-persist-reader-root .ttpr-recall-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+#tt-persist-reader-root .ttpr-recall-card-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+#tt-persist-reader-root .ttpr-recall-card-icon {
+  color: var(--ttpr-accent);
+}
+
+#tt-persist-reader-root .ttpr-recall-card-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ttpr-heading);
+}
+
+#tt-persist-reader-root .ttpr-recall-card-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--ttpr-text-secondary);
+}
+
+#tt-persist-reader-root .ttpr-recall-master-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+#tt-persist-reader-root .ttpr-recall-master-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ttpr-heading);
+}
+
+#tt-persist-reader-root .ttpr-recall-status-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+#tt-persist-reader-root .ttpr-recall-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  color: var(--ttpr-text);
+  cursor: pointer;
+}
+
+#tt-persist-reader-root .ttpr-recall-check input[type='checkbox'] {
+  accent-color: var(--ttpr-accent);
+  margin: 0;
+  width: 14px;
+  height: 14px;
+  cursor: pointer;
+}
+
+#tt-persist-reader-root .ttpr-recall-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin-bottom: 0;
+}
+
+#tt-persist-reader-root .ttpr-recall-models-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+#tt-persist-reader-root .ttpr-recall-two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+#tt-persist-reader-root .ttpr-recall-subsection {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+#tt-persist-reader-root .ttpr-recall-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+#tt-persist-reader-root .ttpr-recall-num-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+  gap: 10px;
+}
+
+#tt-persist-reader-root .ttpr-recall-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+#tt-persist-reader-root .ttpr-recall-field.is-full {
+  grid-column: 1 / -1;
+}
+
+#tt-persist-reader-root .ttpr-recall-field.is-span2 {
+  grid-column: span 2;
+}
+
+#tt-persist-reader-root .ttpr-recall-field-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ttpr-text-secondary);
+}
+
+#tt-persist-reader-root .ttpr-recall-field-hint {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ttpr-text-muted);
+}
+
+#tt-persist-reader-root .ttpr-recall-detected-box {
+  padding: 7px 10px;
+  border-radius: var(--ttpr-radius-sm);
+  background: var(--ttpr-code-bg);
+  border: 1px solid var(--ttpr-border-subtle);
+  font-size: 11.5px;
+  color: var(--ttpr-text-secondary);
+  word-break: break-all;
+}
+
+/* API Key Box & Connection Test */
+
+#tt-persist-reader-root .ttpr-recall-cred-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+#tt-persist-reader-root .ttpr-recall-cred-pill.is-configured {
+  background: var(--ttpr-add-bg);
+  color: var(--ttpr-add);
+}
+
+#tt-persist-reader-root .ttpr-recall-cred-pill.is-unconfigured {
+  background: var(--ttpr-pill-track);
+  color: var(--ttpr-text-muted);
+}
+
+#tt-persist-reader-root .ttpr-recall-key-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--ttpr-rail-files);
+  border: 1px solid var(--ttpr-border-subtle);
+}
+
+#tt-persist-reader-root .ttpr-recall-key-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+#tt-persist-reader-root .ttpr-recall-key-input {
+  flex: 1 1 180px;
+}
+
+#tt-persist-reader-root .ttpr-recall-key-notice {
+  font-size: 11.5px;
+  color: var(--ttpr-add);
+}
+
+#tt-persist-reader-root .ttpr-recall-key-notice.is-error {
+  color: var(--ttpr-del);
+}
+
+#tt-persist-reader-root .ttpr-recall-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+#tt-persist-reader-root .ttpr-recall-btn-primary {
+  background: var(--ttpr-accent-soft);
+  border-color: var(--ttpr-accent-border);
+  color: var(--ttpr-accent);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+#tt-persist-reader-root .ttpr-recall-btn-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ttpr-accent) 18%, transparent);
+}
+
+#tt-persist-reader-root .ttpr-recall-btn-warn {
+  background: var(--ttpr-mod-bg);
+  border-color: color-mix(in srgb, var(--ttpr-mod) 40%, transparent);
+  color: var(--ttpr-mod);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+#tt-persist-reader-root .ttpr-recall-btn-danger {
+  background: var(--ttpr-del-bg);
+  border-color: color-mix(in srgb, var(--ttpr-del) 40%, transparent);
+  color: var(--ttpr-del);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+#tt-persist-reader-root .ttpr-recall-test-btn,
+#tt-persist-reader-root .ttpr-recall-clear-old-btn,
+#tt-persist-reader-root .ttpr-recall-clear-chat-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+#tt-persist-reader-root .ttpr-recall-test-result {
+  padding: 9px 11px;
+  border-radius: 7px;
+  border: 1px solid var(--ttpr-border-subtle);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+#tt-persist-reader-root .ttpr-recall-test-result.is-ok {
+  background: var(--ttpr-add-bg);
+  border-color: color-mix(in srgb, var(--ttpr-add) 32%, transparent);
+  color: var(--ttpr-heading);
+}
+
+#tt-persist-reader-root .ttpr-recall-test-result.is-err {
+  background: var(--ttpr-del-bg);
+  border-color: color-mix(in srgb, var(--ttpr-del) 35%, transparent);
+  color: var(--ttpr-del);
+}
+
+#tt-persist-reader-root .ttpr-recall-test-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+#tt-persist-reader-root .ttpr-recall-test-url {
+  font-size: 11px;
+  color: var(--ttpr-text-secondary);
+  word-break: break-all;
+}
+
+#tt-persist-reader-root .ttpr-recall-test-err {
+  font-size: 11.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+/* Vector Index Panel */
+
+#tt-persist-reader-root .ttpr-recall-empty-inline {
+  padding: 14px 10px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--ttpr-text-muted);
+}
+
+#tt-persist-reader-root .ttpr-recall-index-meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 16px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--ttpr-rail-files);
+  border: 1px solid var(--ttpr-border-subtle);
+}
+
+#tt-persist-reader-root .ttpr-recall-meta-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+#tt-persist-reader-root .ttpr-recall-meta-label {
+  font-size: 11px;
+  color: var(--ttpr-text-muted);
+}
+
+#tt-persist-reader-root .ttpr-recall-meta-val {
+  font-size: 12px;
+  color: var(--ttpr-heading);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  word-break: break-all;
+}
+
+#tt-persist-reader-root .ttpr-recall-coverage {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+#tt-persist-reader-root .ttpr-recall-coverage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--ttpr-text-secondary);
+}
+
+#tt-persist-reader-root .ttpr-recall-progress-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--ttpr-pill-track);
+  overflow: hidden;
+}
+
+#tt-persist-reader-root .ttpr-recall-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ttpr-accent);
+  transition: width 0.2s var(--ttpr-ease);
+}
+
+#tt-persist-reader-root .ttpr-recall-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
+  gap: 8px;
+}
+
+#tt-persist-reader-root .ttpr-recall-stat-box {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--ttpr-canvas);
+  border: 1px solid var(--ttpr-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+#tt-persist-reader-root .ttpr-recall-stat-box.is-warn {
+  background: var(--ttpr-mod-bg);
+  border-color: color-mix(in srgb, var(--ttpr-mod) 35%, transparent);
+}
+
+#tt-persist-reader-root .ttpr-recall-stat-label {
+  font-size: 11px;
+  color: var(--ttpr-text-muted);
+}
+
+#tt-persist-reader-root .ttpr-recall-stat-num {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ttpr-heading);
+  font-variant-numeric: tabular-nums;
+}
+
+#tt-persist-reader-root .ttpr-recall-rebuild-box {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--ttpr-border-subtle);
+  background: var(--ttpr-rail-files);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+
+#tt-persist-reader-root .ttpr-recall-rebuild-box.is-done {
+  background: var(--ttpr-add-bg);
+  border-color: color-mix(in srgb, var(--ttpr-add) 32%, transparent);
+}
+
+#tt-persist-reader-root .ttpr-recall-rebuild-box.is-error {
+  background: var(--ttpr-del-bg);
+  border-color: color-mix(in srgb, var(--ttpr-del) 35%, transparent);
+  color: var(--ttpr-del);
+}
+
+#tt-persist-reader-root .ttpr-recall-rebuild-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: 500;
+}
+
+#tt-persist-reader-root .ttpr-recall-rebuild-msg {
+  font-size: 11.5px;
+  color: var(--ttpr-text-secondary);
+}
+
+#tt-persist-reader-root .ttpr-recall-index-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+#tt-persist-reader-root .ttpr-recall-confirm-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--ttpr-del-bg);
+  border: 1px solid color-mix(in srgb, var(--ttpr-del) 40%, transparent);
+}
+
+#tt-persist-reader-root .ttpr-recall-confirm-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ttpr-del);
+  font-weight: 500;
+}
+
+#tt-persist-reader-root .ttpr-recall-confirm-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Recall Trace List & Detail */
+
+#tt-persist-reader-root .ttpr-recall-traces-split {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 340px minmax(0, 1fr);
+}
+
+#tt-persist-reader-root .ttpr-recall-trace-list-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--ttpr-border-subtle);
+  background: var(--ttpr-rail);
+}
+
+#tt-persist-reader-root .ttpr-recall-trace-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 10px 8px;
+  border-bottom: 1px solid var(--ttpr-border-subtle);
+  flex-shrink: 0;
+}
+
+#tt-persist-reader-root .ttpr-recall-filter-chips {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+#tt-persist-reader-root .ttpr-recall-clear-traces-btn {
+  align-self: flex-start;
+}
+
+#tt-persist-reader-root .ttpr-recall-trace-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px 8px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+#tt-persist-reader-root .ttpr-recall-trace-row {
+  width: 100%;
+  text-align: left;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ttpr-text);
+  border-radius: 8px;
+  padding: 8px 10px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  transition: background 0.12s var(--ttpr-ease), border-color 0.12s var(--ttpr-ease);
+}
+
+#tt-persist-reader-root .ttpr-recall-trace-row:hover {
+  background: var(--ttpr-hover);
+}
+
+#tt-persist-reader-root .ttpr-recall-trace-row.is-selected {
+  background: var(--ttpr-elevated);
+  border-color: var(--ttpr-accent-border);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+}
+
+#tt-persist-reader-root .ttpr-recall-trace-row-top,
+#tt-persist-reader-root .ttpr-recall-trace-row-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+#tt-persist-reader-root .ttpr-recall-trace-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+#tt-persist-reader-root .ttpr-recall-trace-time {
+  font-size: 11px;
+  color: var(--ttpr-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+#tt-persist-reader-root .ttpr-recall-trace-preview {
+  font-size: 12px;
+  color: var(--ttpr-heading);
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+#tt-persist-reader-root .ttpr-recall-trace-row-foot {
+  font-size: 11px;
+  color: var(--ttpr-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Kind & Status Badges */
+
+#tt-persist-reader-root .ttpr-recall-kind-badge.is-window {
+  background: var(--ttpr-pill-track);
+  color: var(--ttpr-heading);
+}
+
+#tt-persist-reader-root .ttpr-recall-kind-badge.is-push {
+  background: var(--ttpr-accent-soft);
+  color: var(--ttpr-accent);
+}
+
+#tt-persist-reader-root .ttpr-recall-kind-badge.is-pull {
+  background: var(--ttpr-add-bg);
+  color: var(--ttpr-add);
+}
+
+#tt-persist-reader-root .ttpr-recall-kind-badge.is-sandbox {
+  background: var(--ttpr-mod-bg);
+  color: var(--ttpr-mod);
+}
+
+#tt-persist-reader-root .ttpr-recall-status-badge.is-ok {
+  background: var(--ttpr-add-bg);
+  color: var(--ttpr-add);
+}
+
+#tt-persist-reader-root .ttpr-recall-status-badge.is-partial,
+#tt-persist-reader-root .ttpr-recall-status-badge.is-timeout {
+  background: var(--ttpr-mod-bg);
+  color: var(--ttpr-mod);
+}
+
+#tt-persist-reader-root .ttpr-recall-status-badge.is-error {
+  background: var(--ttpr-del-bg);
+  color: var(--ttpr-del);
+}
+
+#tt-persist-reader-root .ttpr-recall-status-badge.is-empty,
+#tt-persist-reader-root .ttpr-recall-status-badge.is-skipped,
+#tt-persist-reader-root .ttpr-recall-status-badge.is-cancelled {
+  background: var(--ttpr-pill-track);
+  color: var(--ttpr-text-muted);
+}
+
+/* Trace Detail Pane */
+
+#tt-persist-reader-root .ttpr-recall-trace-detail-pane {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--ttpr-canvas);
+}
+
+#tt-persist-reader-root .ttpr-recall-trace-detail-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 20px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+#tt-persist-reader-root .ttpr-recall-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--ttpr-border-subtle);
+}
+
+#tt-persist-reader-root .ttpr-recall-total-ms {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ttpr-heading);
+}
+
+#tt-persist-reader-root .ttpr-recall-detail-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--ttpr-radius-md);
+  background: var(--ttpr-elevated);
+  border: 1px solid var(--ttpr-border-subtle);
+}
+
+#tt-persist-reader-root .ttpr-recall-block-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+#tt-persist-reader-root .ttpr-recall-block-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ttpr-heading);
+}
+
+#tt-persist-reader-root .ttpr-recall-cache-stat {
+  font-size: 11px;
+  color: var(--ttpr-text-muted);
+}
+
+#tt-persist-reader-root .ttpr-recall-meta-dl {
+  margin: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 5px 14px;
+  font-size: 12px;
+}
+
+#tt-persist-reader-root .ttpr-recall-meta-dl dt {
+  color: var(--ttpr-text-muted);
+}
+
+#tt-persist-reader-root .ttpr-recall-meta-dl dd {
+  margin: 0;
+  color: var(--ttpr-text);
+  word-break: break-all;
+}
+
+/* Timing Bar */
+
+#tt-persist-reader-root .ttpr-recall-timing-bar {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--ttpr-pill-track);
+  display: flex;
+  overflow: hidden;
+}
+
+#tt-persist-reader-root .ttpr-recall-timing-seg {
+  height: 100%;
+  min-width: 0;
+}
+
+#tt-persist-reader-root .ttpr-recall-timing-seg.is-read,
+#tt-persist-reader-root .ttpr-recall-timing-dot.is-read {
+  background: var(--ttpr-text-muted);
+}
+
+#tt-persist-reader-root .ttpr-recall-timing-seg.is-embedding,
+#tt-persist-reader-root .ttpr-recall-timing-dot.is-embedding {
+  background: var(--ttpr-accent);
+}
+
+#tt-persist-reader-root .ttpr-recall-timing-seg.is-bm25,
+#tt-persist-reader-root .ttpr-recall-timing-dot.is-bm25 {
+  background: var(--ttpr-mod);
+}
+
+#tt-persist-reader-root .ttpr-recall-timing-seg.is-rerank,
+#tt-persist-reader-root .ttpr-recall-timing-dot.is-rerank {
+  background: var(--ttpr-add);
+}
+
+#tt-persist-reader-root .ttpr-recall-timing-legend {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--ttpr-text-secondary);
+}
+
+#tt-persist-reader-root .ttpr-recall-timing-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+#tt-persist-reader-root .ttpr-recall-timing-item.is-total {
+  margin-left: auto;
+  font-weight: 600;
+  color: var(--ttpr-heading);
+}
+
+#tt-persist-reader-root .ttpr-recall-timing-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+/* Queries & Reasons */
+
+#tt-persist-reader-root .ttpr-recall-query-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+#tt-persist-reader-root .ttpr-recall-query-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+#tt-persist-reader-root .ttpr-recall-query-text {
+  color: var(--ttpr-text);
+  word-break: break-word;
+}
+
+#tt-persist-reader-root .ttpr-recall-reason-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+#tt-persist-reader-root .ttpr-recall-reason-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: var(--ttpr-mod-bg);
+  color: var(--ttpr-heading);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+/* Hit Cards */
+
+#tt-persist-reader-root .ttpr-recall-hit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+#tt-persist-reader-root .ttpr-recall-hit {
+  border: 1px solid var(--ttpr-border-subtle);
+  border-radius: 8px;
+  background: var(--ttpr-canvas);
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+#tt-persist-reader-root .ttpr-recall-hit-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+#tt-persist-reader-root .ttpr-recall-hit-loc {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+#tt-persist-reader-root .ttpr-recall-score-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+#tt-persist-reader-root .ttpr-recall-score-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  font-size: 11px;
+}
+
+#tt-persist-reader-root .ttpr-recall-score-q {
+  font-weight: 600;
+  color: var(--ttpr-text-muted);
+  margin-right: 2px;
+}
+
+#tt-persist-reader-root .ttpr-recall-score-pill {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--ttpr-pill-track);
+  color: var(--ttpr-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+#tt-persist-reader-root .ttpr-recall-score-pill.is-vec {
+  background: var(--ttpr-accent-soft);
+  color: var(--ttpr-accent);
+}
+
+#tt-persist-reader-root .ttpr-recall-score-pill.is-rerank {
+  background: var(--ttpr-add-bg);
+  color: var(--ttpr-add);
+  font-weight: 600;
+}
+
+#tt-persist-reader-root .ttpr-recall-score-pill.is-fallback {
+  background: var(--ttpr-mod-bg);
+  color: var(--ttpr-mod);
+  font-weight: 600;
+}
+
+#tt-persist-reader-root .ttpr-recall-hit-collapsed-hint {
+  border: 1px dashed var(--ttpr-border-subtle);
+  background: transparent;
+  color: var(--ttpr-text-muted);
+  border-radius: 6px;
+  padding: 6px 9px;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s var(--ttpr-ease), color 0.12s var(--ttpr-ease);
+}
+
+#tt-persist-reader-root .ttpr-recall-hit-collapsed-hint:hover {
+  background: var(--ttpr-hover);
+  color: var(--ttpr-text);
+}
+
+#tt-persist-reader-root .ttpr-recall-hit-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--ttpr-border-subtle);
+}
+
+#tt-persist-reader-root .ttpr-recall-hit-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--ttpr-heading);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+#tt-persist-reader-root .ttpr-recall-hit-ctx {
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: var(--ttpr-rail-files);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+#tt-persist-reader-root .ttpr-recall-hit-ctx-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ttpr-text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+#tt-persist-reader-root .ttpr-recall-hit-ctx-line {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ttpr-text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Sandbox & Rendered Output Preview */
+
+#tt-persist-reader-root .ttpr-recall-textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 82px;
+  line-height: 1.55;
+}
+
+#tt-persist-reader-root .ttpr-recall-preview-pre {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--ttpr-border-subtle);
+  background: var(--ttpr-code-bg);
+  color: var(--ttpr-text);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 360px;
+  overflow: auto;
+}
+
+@media (max-width: 860px) {
+  #tt-persist-reader-root .ttpr-recall-models-grid,
+  #tt-persist-reader-root .ttpr-recall-two-col,
+  #tt-persist-reader-root .ttpr-recall-index-meta {
+    grid-template-columns: 1fr;
+  }
+
+  #tt-persist-reader-root .ttpr-recall-field.is-span2 {
+    grid-column: span 1;
+  }
+
+  #tt-persist-reader-root .ttpr-recall-traces-split {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(180px, 38%) minmax(0, 1fr);
+  }
+
+  #tt-persist-reader-root .ttpr-recall-trace-list-pane {
+    border-right: none;
+    border-bottom: 1px solid var(--ttpr-border-subtle);
+  }
+
+  #tt-persist-reader-root .ttpr-recall-settings-scroll,
+  #tt-persist-reader-root .ttpr-recall-sandbox-scroll {
+    padding: 12px 12px 24px;
+  }
+
+  #tt-persist-reader-root .ttpr-recall-topbar {
+    padding: 10px 12px;
+  }
+}

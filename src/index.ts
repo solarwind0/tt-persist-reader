@@ -4,6 +4,8 @@ import ExtensionSettingsPanel from './components/ExtensionSettingsPanel.vue';
 import { createHostClient, waitForHostReady } from './host/client';
 import { createSettingsStore, type SettingsStore } from './host/settings-store';
 import { createI18n, I18N_KEY, type I18nContext } from './i18n';
+import { RECALL_UI_KEY, type RecallUiPort } from './recall/contracts';
+import { createRecallController, type RecallController } from './state/recall-controller';
 import { createReaderController, type ReaderController } from './state/reader-controller';
 import './style.css';
 
@@ -20,6 +22,7 @@ let wandItem: HTMLDivElement | null = null;
 let hostMountObserver: MutationObserver | null = null;
 let remountTimer: ReturnType<typeof setTimeout> | null = null;
 let controller: ReaderController | null = null;
+let recallController: RecallController | null = null;
 let settingsStore: SettingsStore | null = null;
 let i18nContext: I18nContext | null = null;
 
@@ -90,6 +93,7 @@ function mountSettingsPanel(
   ctrl: ReaderController,
   settings: SettingsStore,
   i18n: I18nContext,
+  recallUi: RecallUiPort | null,
 ): boolean {
   const hostEl =
     document.getElementById('extensions_settings2') ??
@@ -128,6 +132,9 @@ function mountSettingsPanel(
     settings,
   });
   settingsApp.provide(I18N_KEY, i18n);
+  if (recallUi) {
+    settingsApp.provide(RECALL_UI_KEY, recallUi);
+  }
   settingsApp.mount(mount);
   return true;
 }
@@ -141,7 +148,7 @@ function needsHostRemount(): boolean {
 function ensureHostMounts(): void {
   if (!mounted || !controller || !settingsStore || !i18nContext) return;
   mountWandMenuItem(controller, i18nContext);
-  mountSettingsPanel(controller, settingsStore, i18nContext);
+  mountSettingsPanel(controller, settingsStore, i18nContext, recallController?.ui ?? null);
 }
 
 function startHostMountObserver(): void {
@@ -216,6 +223,9 @@ export function dispose(): void {
   floatingMount?.remove();
   floatingMount = null;
 
+  recallController?.dispose();
+  recallController = null;
+
   controller?.dispose();
   controller = null;
 
@@ -250,8 +260,13 @@ export async function bootstrap(): Promise<void> {
 
       const i18n = createI18n();
       const ctrl = createReaderController(host, settings);
+      const recall = createRecallController({
+        host,
+        readerController: ctrl,
+      });
 
       controller = ctrl;
+      recallController = recall;
       settingsStore = settings;
       i18nContext = i18n;
 
@@ -268,6 +283,7 @@ export async function bootstrap(): Promise<void> {
         host,
       });
       floatingApp.provide(I18N_KEY, i18n);
+      floatingApp.provide(RECALL_UI_KEY, recall.ui);
       floatingApp.mount(mount);
 
       mounted = true;
@@ -279,6 +295,7 @@ export async function bootstrap(): Promise<void> {
       // Read-only convenience handle for console debugging
       (window as unknown as Record<string, unknown>).__TT_PERSIST_READER__ = {
         open: () => ctrl.open(),
+        openRecall: () => recall.ui.openConsole(),
         close: () => ctrl.close(),
         toggle: () => ctrl.toggle(),
       };
@@ -286,6 +303,7 @@ export async function bootstrap(): Promise<void> {
       detachLifecycleListeners();
       onPageHideListener = (e: PageTransitionEvent) => {
         void settingsStore?.flush();
+        void recallController?.flush();
         if (!e.persisted) {
           dispose();
         }
@@ -296,11 +314,19 @@ export async function bootstrap(): Promise<void> {
             void bootstrap();
           } else {
             ensureHostMounts();
+            void recallController?.ensureHostBindings();
           }
         }
       };
       window.addEventListener('pagehide', onPageHideListener);
       window.addEventListener('pageshow', onPageShowListener);
+
+      // Initialize Recall subsystem without blocking initial reader mount
+      try {
+        await recall.initialize();
+      } catch (recallErr) {
+        console.warn('[Persist Reader] Failed to initialize recall subsystem:', recallErr);
+      }
     } catch (err) {
       console.error('[Persist Reader] Failed to initialize extension:', err);
       if (epoch === lifecycleEpoch) {

@@ -3,6 +3,7 @@ import type {
   AgentRunEvent,
   AgentRunStatus,
   AgentRunSummary,
+  AgentToolsApi,
   ChatHandle,
   ChatHistoryPage,
   ChatRef,
@@ -11,6 +12,7 @@ import type {
   HostEventCallbacks,
   HostUnsubscribe,
   ReadWorkspaceFileResult,
+  RecallEventCallbacks,
   RunEventPage,
   RunEventPageRequest,
   SillyTavernContext,
@@ -278,6 +280,50 @@ export function createHostClient(apiOverride?: TauriTavernApi | null): HostClien
     };
   }
 
+  function subscribeRecallEvents(callbacks: RecallEventCallbacks): () => void {
+    const ctx = getSillyTavernContext();
+    const source = ctx?.eventSource;
+    const types = ctx?.eventTypes ?? {};
+    if (!source?.on) {
+      return () => {};
+    }
+
+    const bindings: Array<[string, (...args: unknown[]) => unknown]> = [];
+    const bind = (
+      eventName: string | undefined,
+      fn: ((...args: unknown[]) => void | Promise<void>) | undefined,
+    ) => {
+      if (!eventName || !fn) return;
+      const listener = async (...args: unknown[]): Promise<void> => {
+        try {
+          await fn(...args);
+        } catch (err) {
+          console.warn(`[Persist Reader] Recall event handler failed (${eventName}):`, err);
+        }
+      };
+      source.on?.(eventName, listener);
+      bindings.push([eventName, listener]);
+    };
+
+    bind(types.GENERATION_STARTED ?? 'generation_started', callbacks.onGenerationStarted as ((...args: unknown[]) => void | Promise<void>) | undefined);
+    bind(types.GENERATION_AFTER_COMMANDS ?? 'generation_after_commands', callbacks.onGenerationAfterCommands);
+    bind(types.GENERATE_AFTER_DATA ?? 'generate_after_data', callbacks.onGenerateAfterData as ((...args: unknown[]) => void | Promise<void>) | undefined);
+    bind(types.GENERATION_ENDED ?? 'generation_ended', callbacks.onGenerationEnded);
+    bind(types.GENERATION_STOPPED ?? 'generation_stopped', callbacks.onGenerationStopped);
+    bind(types.CHAT_CHANGED ?? 'chat_id_changed', callbacks.onChatChanged);
+    bind(types.MESSAGE_RECEIVED ?? 'message_received', callbacks.onMessageReceived);
+    bind(types.MESSAGE_SWIPED ?? 'message_swiped', callbacks.onMessageSwiped);
+    bind(types.MESSAGE_DELETED ?? 'message_deleted', callbacks.onMessageDeleted);
+    bind(types.MESSAGE_UPDATED ?? 'message_updated', callbacks.onMessageUpdated);
+
+    return () => {
+      for (const [eventName, listener] of bindings) {
+        source.off?.(eventName, listener);
+        source.removeListener?.(eventName, listener);
+      }
+    };
+  }
+
   function getViewport(): { width: number; height: number } {
     const api = getApi();
     try {
@@ -325,6 +371,10 @@ export function createHostClient(apiOverride?: TauriTavernApi | null): HostClien
     return getApi()?.extension?.store ?? null;
   }
 
+  function getAgentTools(): AgentToolsApi | null {
+    return getApi()?.agent?.tools ?? null;
+  }
+
   return {
     isAvailable,
     getCurrentChatKey,
@@ -339,8 +389,10 @@ export function createHostClient(apiOverride?: TauriTavernApi | null): HostClien
     sanitizeHtml: sanitizeHtmlSafe,
     highlightCode,
     subscribeHostEvents,
+    subscribeRecallEvents,
     getViewport,
     subscribeViewport,
     getExtensionStore,
+    getAgentTools,
   };
 }

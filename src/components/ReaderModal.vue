@@ -1,15 +1,17 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, inject, onMounted, onUnmounted, ref, watch } from 'vue';
 import { shortId } from '../core/versions';
 import { READER_THEMES, type SettingsStore } from '../host/settings-store';
 import { useI18n } from '../i18n';
 import type { MessageKey } from '../i18n/types';
-import type { ReaderController } from '../state/reader-controller';
+import { RECALL_UI_KEY } from '../recall/contracts';
+import type { ReaderController, ReaderViewMode } from '../state/reader-controller';
 import AppearancePopover from './AppearancePopover.vue';
 import DiffViewer from './DiffViewer.vue';
 import FileTree from './FileTree.vue';
 import Icon from './Icon.vue';
 import MarkdownReader from './MarkdownReader.vue';
+import RecallConsole from './recall/RecallConsole.vue';
 import VersionList from './VersionList.vue';
 
 const props = defineProps<{
@@ -18,6 +20,8 @@ const props = defineProps<{
 }>();
 
 const { t } = useI18n();
+const recallUi = inject(RECALL_UI_KEY, null);
+const viewSurface = ref<'reader' | 'recall'>('reader');
 const showAppearance = ref(false);
 const showMetaInfo = ref(false);
 const bannerDismissed = ref(false);
@@ -97,7 +101,7 @@ function focusModalElement() {
 // Pre-flush: capture trigger focus before modal DOM mounts, and close popovers on close
 watch(
   () => props.controller.isOpen.value,
-  (open) => {
+  (open, prevOpen) => {
     if (open) {
       const active = document.activeElement;
       if (active instanceof HTMLElement && (!modalEl.value || !modalEl.value.contains(active))) {
@@ -107,6 +111,9 @@ watch(
       showAppearance.value = false;
       showMetaInfo.value = false;
       triedLoadEarlier.value = false;
+      if (prevOpen) {
+        viewSurface.value = 'reader';
+      }
     }
   },
 );
@@ -127,6 +134,34 @@ watch(
   },
   { flush: 'post' },
 );
+
+function selectReaderMode(mode: ReaderViewMode) {
+  viewSurface.value = 'reader';
+  void props.controller.setViewMode(mode);
+}
+
+function selectRecallSurface() {
+  if (!recallUi) return;
+  viewSurface.value = 'recall';
+  showMetaInfo.value = false;
+}
+
+function onRefreshClick() {
+  if (viewSurface.value === 'recall' && recallUi) {
+    void recallUi.refreshIndexStats();
+    return;
+  }
+  void props.controller.refresh({ force: true });
+}
+
+function onOpenRecallConsoleEvent() {
+  if (!recallUi) return;
+  viewSurface.value = 'recall';
+  showMetaInfo.value = false;
+  if (!props.controller.isOpen.value) {
+    void props.controller.open();
+  }
+}
 
 function toggleFocusMode() {
   void props.settings.update({ focusMode: !props.settings.state.focusMode });
@@ -197,6 +232,7 @@ function onDocumentPointerDown(e: MouseEvent) {
 
 onMounted(() => {
   window.addEventListener('keydown', onKeyDown, true);
+  window.addEventListener('ttpr:open-recall-console', onOpenRecallConsoleEvent);
   document.addEventListener('pointerdown', onDocumentPointerDown);
   if (props.controller.isOpen.value) {
     const active = document.activeElement;
@@ -209,6 +245,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeyDown, true);
+  window.removeEventListener('ttpr:open-recall-console', onOpenRecallConsoleEvent);
   document.removeEventListener('pointerdown', onDocumentPointerDown);
   previouslyFocusedEl = null;
 });
@@ -228,7 +265,7 @@ onUnmounted(() => {
       <header class="ttpr-header">
         <div class="ttpr-header-left">
           <button
-            v-if="controller.floors.value.length > 0"
+            v-if="viewSurface === 'reader' && controller.floors.value.length > 0"
             type="button"
             class="ttpr-ghost-icon-btn ttpr-focus-toggle"
             :class="{ 'is-active': settings.state.focusMode }"
@@ -239,12 +276,16 @@ onUnmounted(() => {
           </button>
 
           <span class="ttpr-brand-mark" aria-hidden="true">
-            <Icon name="book" :size="16" />
+            <Icon :name="viewSurface === 'recall' ? 'sparkles' : 'book'" :size="16" />
           </span>
 
           <div class="ttpr-breadcrumb">
             <span class="ttpr-brand-name">{{ t('app.title') }}</span>
-            <template v-if="activeVersion">
+            <template v-if="viewSurface === 'recall'">
+              <span class="ttpr-crumb-sep">/</span>
+              <span class="ttpr-crumb-file">{{ t('recall.navTab') }}</span>
+            </template>
+            <template v-else-if="activeVersion">
               <span class="ttpr-crumb-sep">/</span>
               <span class="ttpr-crumb-floor">
                 {{ t('versions.floor', { n: activeVersion.messageIndex }) }}
@@ -259,7 +300,7 @@ onUnmounted(() => {
           </div>
 
           <!-- Compact Snapshot Metadata Popover -->
-          <div v-if="activeVersion" ref="metaWrapEl" class="ttpr-popover-anchor">
+          <div v-if="viewSurface === 'reader' && activeVersion" ref="metaWrapEl" class="ttpr-popover-anchor">
             <button
               type="button"
               class="ttpr-meta-trigger"
@@ -295,8 +336,8 @@ onUnmounted(() => {
             <button
               type="button"
               class="ttpr-seg-btn"
-              :class="{ 'is-active': controller.viewMode.value === 'rendered' }"
-              @click="controller.setViewMode('rendered')"
+              :class="{ 'is-active': viewSurface === 'reader' && controller.viewMode.value === 'rendered' }"
+              @click="selectReaderMode('rendered')"
             >
               <Icon name="eye" :size="13" />
               <span>{{ t('reader.modeRendered') }}</span>
@@ -304,8 +345,8 @@ onUnmounted(() => {
             <button
               type="button"
               class="ttpr-seg-btn"
-              :class="{ 'is-active': controller.viewMode.value === 'raw' }"
-              @click="controller.setViewMode('raw')"
+              :class="{ 'is-active': viewSurface === 'reader' && controller.viewMode.value === 'raw' }"
+              @click="selectReaderMode('raw')"
             >
               <Icon name="code" :size="13" />
               <span>{{ t('reader.modeRaw') }}</span>
@@ -313,11 +354,21 @@ onUnmounted(() => {
             <button
               type="button"
               class="ttpr-seg-btn"
-              :class="{ 'is-active': controller.viewMode.value === 'diff' }"
-              @click="controller.setViewMode('diff')"
+              :class="{ 'is-active': viewSurface === 'reader' && controller.viewMode.value === 'diff' }"
+              @click="selectReaderMode('diff')"
             >
               <Icon name="diff" :size="13" />
               <span>{{ t('reader.modeDiff') }}</span>
+            </button>
+            <button
+              v-if="recallUi"
+              type="button"
+              class="ttpr-seg-btn ttpr-seg-recall-btn"
+              :class="{ 'is-active': viewSurface === 'recall' }"
+              @click="selectRecallSurface"
+            >
+              <Icon name="sparkles" :size="13" />
+              <span>{{ t('recall.navTab') }}</span>
             </button>
           </div>
         </div>
@@ -353,10 +404,19 @@ onUnmounted(() => {
           <button
             type="button"
             class="ttpr-ghost-icon-btn"
-            :class="{ 'is-spinning': controller.loading.value }"
+            :class="{
+              'is-spinning':
+                viewSurface === 'recall' && recallUi
+                  ? recallUi.indexStatsLoading.value
+                  : controller.loading.value,
+            }"
             :title="t('app.refresh')"
-            :disabled="controller.loading.value"
-            @click="controller.refresh({ force: true })"
+            :disabled="
+              viewSurface === 'recall' && recallUi
+                ? recallUi.indexStatsLoading.value
+                : controller.loading.value
+            "
+            @click="onRefreshClick"
           >
             <Icon name="refresh" :size="15" />
           </button>
@@ -420,7 +480,7 @@ onUnmounted(() => {
       </div>
 
       <!-- Mobile Tab Switcher -->
-      <nav v-if="controller.floors.value.length > 0" class="ttpr-mobile-tabs">
+      <nav v-if="viewSurface === 'reader' && controller.floors.value.length > 0" class="ttpr-mobile-tabs">
         <button
           type="button"
           class="ttpr-mobile-tab"
@@ -449,7 +509,9 @@ onUnmounted(() => {
 
       <!-- Main Body -->
       <div class="ttpr-body">
-        <div v-if="!controller.hostAvailable.value" class="ttpr-empty-state">
+        <RecallConsole v-if="viewSurface === 'recall' && recallUi" :recall-ui="recallUi" />
+
+        <div v-else-if="!controller.hostAvailable.value" class="ttpr-empty-state">
           {{ t('app.noHost') }}
         </div>
 

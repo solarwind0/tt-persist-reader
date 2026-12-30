@@ -166,6 +166,63 @@ export interface ExtensionStoreApi {
   tryGetJson: (options: { namespace: string; key: string; table?: string }) => Promise<{ found: boolean; value?: unknown }>;
   setJson: (options: { namespace: string; key: string; value: unknown; table?: string }) => Promise<void>;
   deleteJson?: (options: { namespace: string; key: string; table?: string }) => Promise<void>;
+  listKeys?: (options: { namespace: string; table?: string }) => Promise<string[]>;
+  listTables?: (options: { namespace: string }) => Promise<string[]>;
+  deleteTable?: (options: { namespace: string; table: string }) => Promise<void>;
+  getBlob?: (options: { namespace: string; key: string; table?: string }) => Promise<Blob | Uint8Array | ArrayBuffer | null>;
+  setBlob?: (options: { namespace: string; key: string; data: Uint8Array | Blob; table?: string }) => Promise<void>;
+  deleteBlob?: (options: { namespace: string; key: string; table?: string }) => Promise<void>;
+  listBlobKeys?: (options: { namespace: string; table?: string }) => Promise<string[]>;
+}
+
+export interface AgentToolTarget {
+  kind: 'chat' | 'session' | string;
+  chatRef?: ChatRef;
+  stableChatId?: string;
+  sessionId?: string;
+  [key: string]: unknown;
+}
+
+export interface AgentToolExecutionContext {
+  runId: string;
+  invocationId?: string;
+  signal?: AbortSignal;
+  target?: AgentToolTarget;
+  chatRef?: ChatRef;
+  stableChatId?: string;
+  [key: string]: unknown;
+}
+
+export interface AgentToolDefinition {
+  extensionId: string;
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  contexts: readonly ('chat' | 'session' | string)[];
+  enabled?: boolean;
+  returnsImages?: boolean;
+}
+
+export type AgentToolExecutor = (
+  args: Record<string, unknown>,
+  context: AgentToolExecutionContext,
+) => Promise<unknown> | unknown;
+
+export interface AgentToolInfo {
+  id: string;
+  name?: string;
+  description?: string;
+  enabled?: boolean;
+  contexts?: readonly string[];
+  [key: string]: unknown;
+}
+
+export interface AgentToolsApi {
+  register: (definition: AgentToolDefinition, execute: AgentToolExecutor) => Promise<void> | void;
+  setEnabled: (toolId: string, enabled: boolean) => Promise<void> | void;
+  list: (
+    options?: { context?: 'chat' | 'session' | string },
+  ) => Promise<{ tools: AgentToolInfo[]; diagnostics?: unknown[] } | AgentToolInfo[]> | { tools: AgentToolInfo[]; diagnostics?: unknown[] } | AgentToolInfo[];
 }
 
 export interface TauriTavernApi {
@@ -198,6 +255,7 @@ export interface TauriTavernApi {
       handler: (event: AgentRunEvent) => void,
       options?: { afterSeq?: number; limit?: number; intervalMs?: number; onError?: (err: unknown) => void },
     ) => HostUnsubscribe;
+    tools?: AgentToolsApi;
   };
   layout?: {
     snapshot: () => LayoutSnapshot;
@@ -209,9 +267,48 @@ export interface TauriTavernApi {
 }
 
 export interface SillyTavernEventSource {
-  on?: (event: string, listener: (...args: unknown[]) => void) => void;
-  off?: (event: string, listener: (...args: unknown[]) => void) => void;
-  removeListener?: (event: string, listener: (...args: unknown[]) => void) => void;
+  on?: (event: string, listener: (...args: unknown[]) => unknown) => void;
+  off?: (event: string, listener: (...args: unknown[]) => unknown) => void;
+  removeListener?: (event: string, listener: (...args: unknown[]) => unknown) => void;
+}
+
+export interface SillyTavernMacroEnv {
+  extra?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface SillyTavernMacroUnnamedArgSpec {
+  name: string;
+  type?: string;
+  optional?: boolean;
+  description?: string;
+}
+
+export interface SillyTavernMacroHandlerContext {
+  env?: SillyTavernMacroEnv;
+  unnamedArgs?: readonly (string | undefined)[];
+  args?: readonly (string | undefined)[];
+  list?: readonly (string | undefined)[];
+  raw?: string;
+  [key: string]: unknown;
+}
+
+export interface SillyTavernMacroDefinition {
+  description?: string;
+  unnamedArgs?: readonly SillyTavernMacroUnnamedArgSpec[];
+  strictArgs?: boolean;
+  handler: (ctx: SillyTavernMacroHandlerContext) => string;
+  [key: string]: unknown;
+}
+
+export interface SillyTavernMacrosApi {
+  register?: (name: string, definition: SillyTavernMacroDefinition) => unknown;
+  unregister?: (name: string) => unknown;
+  envBuilder?: {
+    registerProvider?: (provider: (env: SillyTavernMacroEnv) => void) => unknown;
+  };
+  captureContext?: () => unknown;
+  evaluateWithContext?: (text: string, context: unknown, options?: Record<string, unknown>) => string;
 }
 
 export interface SillyTavernContext {
@@ -222,6 +319,17 @@ export interface SillyTavernContext {
   chatId?: string | null;
   eventSource?: SillyTavernEventSource;
   eventTypes?: Record<string, string>;
+  macros?: SillyTavernMacrosApi;
+  registerMacro?: (
+    key: string,
+    value: string | ((nonce?: unknown, env?: SillyTavernMacroEnv) => string),
+    description?: string,
+  ) => unknown;
+  unregisterMacro?: (key: string) => unknown;
+  powerUserSettings?: {
+    experimental_macro_engine?: boolean;
+    [key: string]: unknown;
+  };
   messageFormatting?: (
     mes: string,
     chName: string,
@@ -248,6 +356,12 @@ declare global {
       getLanguage?: (lang: string) => unknown;
       highlight?: (code: string, options: { language: string; ignoreIllegals?: boolean }) => { value: string };
     };
+    ttPersistReaderRecallInterceptor?: (
+      chat: RawChatMessage[],
+      contextSize: number,
+      abort: (stop: boolean) => void,
+      type?: string,
+    ) => Promise<void> | void;
   }
 }
 
@@ -256,6 +370,19 @@ export interface HostEventCallbacks {
   onGenerationStarted?: () => void;
   onGenerationEnded?: () => void;
   onMessageUpdated?: () => void;
+}
+
+export interface RecallEventCallbacks {
+  onGenerationStarted?: (type?: unknown, options?: Record<string, unknown>, dryRun?: boolean) => void | Promise<void>;
+  onGenerationAfterCommands?: (...args: unknown[]) => void | Promise<void>;
+  onGenerateAfterData?: (generateData?: unknown, dryRun?: boolean) => void | Promise<void>;
+  onGenerationEnded?: (...args: unknown[]) => void | Promise<void>;
+  onGenerationStopped?: (...args: unknown[]) => void | Promise<void>;
+  onChatChanged?: (...args: unknown[]) => void | Promise<void>;
+  onMessageReceived?: (...args: unknown[]) => void | Promise<void>;
+  onMessageSwiped?: (...args: unknown[]) => void | Promise<void>;
+  onMessageDeleted?: (...args: unknown[]) => void | Promise<void>;
+  onMessageUpdated?: (...args: unknown[]) => void | Promise<void>;
 }
 
 export interface HostClient {
@@ -285,7 +412,9 @@ export interface HostClient {
   sanitizeHtml: (html: string) => string;
   highlightCode: (code: string, language?: string) => string | null;
   subscribeHostEvents: (callbacks: HostEventCallbacks) => () => void;
+  subscribeRecallEvents?: (callbacks: RecallEventCallbacks) => () => void;
   getViewport: () => { width: number; height: number };
   subscribeViewport: (handler: (vp: { width: number; height: number }) => void) => Promise<() => void>;
   getExtensionStore: () => ExtensionStoreApi | null;
+  getAgentTools?: () => AgentToolsApi | null;
 }
