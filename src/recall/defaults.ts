@@ -15,6 +15,7 @@ export const DEFAULT_RECALL_SETTINGS: RecallSettings = {
   embedding: {
     endpoint: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
     model: 'qwen3.7-text-embedding-flash', dimensions: 1024, batchSize: 10, useProxy: true,
+    queryInstruction: '',
   },
   rerank: {
     enabled: false, endpoint: 'https://api.siliconflow.cn/v1', model: 'BAAI/bge-reranker-v2-m3',
@@ -76,8 +77,13 @@ export function normalizeRecallSettings(input: unknown): RecallSettings {
     config.endpoint = label(values.endpoint, config.endpoint);
     config.model = label(values.model, config.model);
   }
-  embedding.dimensions = object(raw.embedding).dimensions === null ? null : clamp(embedding.dimensions ?? 1024, 1, 65536);
+  const rawEmbedding = object(raw.embedding);
+  embedding.dimensions = rawEmbedding.dimensions === null ? null : clamp(embedding.dimensions ?? 1024, 1, 65536);
   embedding.batchSize = clamp(embedding.batchSize, 1, 128);
+  const rawQueryInstruction = typeof rawEmbedding.queryInstruction === 'string'
+    ? rawEmbedding.queryInstruction.trim()
+    : '';
+  embedding.queryInstruction = Array.from(rawQueryInstruction).slice(0, 500).join('').trim();
   const threshold = object(raw.rerank).threshold;
   rerank.threshold = typeof threshold === 'number' && Number.isFinite(threshold)
     ? Math.min(1, Math.max(0, threshold)) : null;

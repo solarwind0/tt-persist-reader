@@ -244,6 +244,7 @@ export const zhHansMessages: Messages = {
   'recall.pushTopK': '召回条数 (topK)',
   'recall.pushContextLines': '上下文邻行',
   'recall.pushMaxChars': '注入最大字数',
+  'recall.pushBudgetHint': '提示：注入最大字数同时计入命中条目与上下文邻行（每条摘要约 200 字）；若调高 topK 或上下文邻行，请同步调大字数预算。',
 
   'recall.pullSection': '按需检索工具 search_summaries',
   'recall.pullEnable': '启用 Agent 检索工具',
@@ -253,6 +254,7 @@ export const zhHansMessages: Messages = {
   'recall.pullContextLines': '默认上下文邻行',
   'recall.pullMaxTotalHits': '合并总命中上限',
   'recall.pullMaxTotalChars': '返回最大字数',
+  'recall.pullBudgetHint': '提示：返回最大字数同时计入命中条目与上下文邻行（每条摘要约 200 字）；若调高 topK、命中上限或上下文邻行，请同步调大字数预算。',
   'recall.pullAllowCustomPath': '允许工具参数指定自定义 persist/ 文件路径',
 
   'recall.embeddingTitle': 'Embedding 向量模型',
@@ -263,6 +265,11 @@ export const zhHansMessages: Messages = {
   'recall.modelLabel': '模型 ID',
   'recall.dimensionsLabel': '向量维度（可选）',
   'recall.dimensionsPlaceholder': '留空使用模型默认',
+  'recall.dimensionsHint': '留空将自动使用模型原生维度；仅支持动态维度（MRL）的模型（如 qwen3.7-text-embedding-flash 的 256/512/768/1024）需手动指定。',
+  'recall.queryInstructionLabel': '查询任务指令（可选）',
+  'recall.queryInstructionPresetBtn': '填入小说摘要推荐指令',
+  'recall.queryInstructionPlaceholder': '留空直接发送原查询；适配 Qwen3 / BGE 等指令型 Embedding 模型',
+  'recall.queryInstructionHint': '仅在检索查询时自动拼装为 Instruct: ...\\nQuery: ...，不影响已存文档向量，随时修改均无需重建向量索引。',
   'recall.batchSizeLabel': '批处理大小 (batchSize)',
   'recall.thresholdLabel': '重排阈值（可选）',
   'recall.thresholdPlaceholder': '留空不过滤，如 0.35',

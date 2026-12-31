@@ -23,14 +23,14 @@
 - **双轨 Markdown 渲染 & 跨文件锚点内链**：默认独立 GFM 渲染器（保留单换行、支持任务列表复选框、支持跨块引用链接），设置中可切回 `ctx.messageFormatting`；支持点击 `persist/` 相对路径及 `#锚点` 直接跳转目标文件并定位章节。
 - **双入口 & 多端适配**：可拖拽记忆位置的悬浮球 + 聊天框左下角魔法棒菜单（`#extensionsMenu`）+ Extensions 抽屉设置面板（偏好存入 `api.extension.store`）；桌面端居中大浮层，移动端遵循 Layout ABI v2 自适应三标签页布局。
 
-## 可选能力：记忆召回与调试台（v0.3.0）
+## 可选能力：记忆召回与调试台（v0.3.x）
 
 默认关闭、按需开启，全程对 `persist/` 工作区与聊天历史保持严格只读，不写入工作区文件或聊天记录。
 
 - **滑窗宏 `{{persist_summaries}}` / `{{persist_summaries::31::60}}`**：在生成前通过双阶段单飞预热（`GENERATION_STARTED` → `generate_interceptor` → `GENERATE_AFTER_DATA`）冻结当前分支已提交的 `summaries.md` 快照至 `env.extra`，按倒序逻辑行区间切片并以正序输出，自动转义嵌套宏语法；兼容新版宏引擎与旧版无参 `registerMacro` 降级，精准处理 `regenerate` / `swipe` 基准回退与 `dryRun` 零外部请求保护。
 - **既视感推送宏 `{{persist_recall}}`**：基于最近用户输入与尾部摘要在预热阶段执行低延迟混合召回，自动排除近窗已覆盖的最近若干条摘要（邻接上下文不越界），将命中结果冻结注入本次提示词及子 Agent 独立预设工作副本。
-- **Agent 批量检索工具 `extension/tt-persist-reader:search_summaries`**：以扩展工具形式注册（启用后可在 Agent Profile 中勾选），支持单次调用传入 1–6 条批量查询；按 **Embedding 向量 + 中文 BM25 + RRF 融合 + 单查询并发 Reranker（单条失败自动回退 RRF）+ Round-Robin 配额去重** 召回结果，运行中直接读取当次 Run 的 `input/persist_snapshot.json` 与工作区事件，严格按当前分支存活条目哈希过滤，杜绝跨分支幽灵记忆。
-- **独立模型接入与 `/proxy/` 兼容**：支持独立配置 OpenAI 兼容的 `/v1/embeddings` 与 `/v1/rerank` 端点、模型名、可选维度与阈值，内置 TauriTavern `/proxy/` 跨域代理开关与连接延迟/维度测试。
+- **Agent 批量检索工具 `extension/tt-persist-reader:search_summaries`**：以扩展工具形式注册（启用后可在 Agent Profile 中勾选），支持单次调用传入 1–6 条批量查询；按 **Embedding 向量 + 中文 BM25 + 随 `topK` 动态扩容的 RRF 融合 + 单查询并发 Reranker（单条失败自动回退 RRF）+ Round-Robin 整行预算去重** 召回结果，并按时间正序合并连续物理行块（`[L45]` / `[L45-L47]`）输出；运行中直接读取当次 Run 的 `input/persist_snapshot.json` 与工作区事件，严格按当前分支存活条目哈希过滤，杜绝跨分支幽灵记忆。
+- **独立模型接入与 `/proxy/` 兼容**：支持独立配置 OpenAI 兼容的 `/v1/embeddings` 与 `/v1/rerank` 端点、模型名、可选动态维度（MRL 留空即使用模型原生维度）与阈值，支持可选的**仅查询端任务指令前缀（Query Instruction）**（按 `Instruct: ...\nQuery: ...` 仅作用于查询向量，提供小说摘要推荐预设，修改指令无需重建文档向量缓存），内置 TauriTavern `/proxy/` 跨域代理开关与连接延迟/维度测试。
 - **隔离凭证存储**：API Key 仅存于 `api.extension.store` 独立私有表 `recall-secrets-v1` 或纯内存 `session` 模式（关闭页面即销毁），绝不写入 `localStorage`、阅读器/召回配置、追踪日志、工具输出或控制台错误。
 - **模型指纹分片向量缓存**：按聊天与 Embedding 模型指纹（endpoint + model + dimensions）隔离存储增量向量分片，切换模型自动识别旧模型残留，支持带进度条与取消能力的一键重建，以及按「旧模型 / 当前聊天 / 全部」分级清理。
 - **三标签页记忆召回与调试台**：内置于阅读器顶栏「记忆召回」视图及 Extensions 抽屉快捷入口，包含 **模型与索引**、**召回日志**（含分阶段耗时分解、命中得分徽章与默认折叠的隐私正文）与 **在线试搜沙盒**（支持多行批量试搜及不落盘的 Rerank 临时覆写对比）。

@@ -244,6 +244,7 @@ export const enMessages: Messages = {
   'recall.pushTopK': 'Top K',
   'recall.pushContextLines': 'Context lines',
   'recall.pushMaxChars': 'Max chars',
+  'recall.pushBudgetHint': 'Tip: Max chars budgets both matched hits and neighbor lines (~200 chars per summary line); raise this budget when increasing topK or context lines.',
 
   'recall.pullSection': 'Pull Tool search_summaries',
   'recall.pullEnable': 'Enable Agent search tool',
@@ -253,6 +254,7 @@ export const enMessages: Messages = {
   'recall.pullContextLines': 'Default context lines',
   'recall.pullMaxTotalHits': 'Max total hits',
   'recall.pullMaxTotalChars': 'Max total chars',
+  'recall.pullBudgetHint': 'Tip: Max total chars budgets both matched hits and neighbor lines (~200 chars per summary line); raise this budget when increasing topK, max hits, or context lines.',
   'recall.pullAllowCustomPath': 'Allow custom persist/ filePath tool argument',
 
   'recall.embeddingTitle': 'Embedding Model',
@@ -263,6 +265,11 @@ export const enMessages: Messages = {
   'recall.modelLabel': 'Model ID',
   'recall.dimensionsLabel': 'Dimensions (optional)',
   'recall.dimensionsPlaceholder': 'Leave blank for default',
+  'recall.dimensionsHint': 'Leave blank to use the model’s native dimension automatically; only set for dynamic-dimension (MRL) models like qwen3.7-text-embedding-flash (256/512/768/1024).',
+  'recall.queryInstructionLabel': 'Query Instruction (optional)',
+  'recall.queryInstructionPresetBtn': 'Use novel recall preset',
+  'recall.queryInstructionPlaceholder': 'Leave blank to send raw queries; recommended for instruction-aware models like Qwen3 / BGE',
+  'recall.queryInstructionHint': 'Applied only to search queries as Instruct: ...\\nQuery: ...; document vectors are untouched, so editing this never requires rebuilding existing vectors.',
   'recall.batchSizeLabel': 'Batch size',
   'recall.thresholdLabel': 'Score threshold (optional)',
   'recall.thresholdPlaceholder': 'Leave blank for none, e.g. 0.35',

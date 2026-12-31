@@ -108,6 +108,8 @@ export interface EmbeddingConfig {
   dimensions: number | null;
   batchSize: number;
   useProxy: boolean;
+  /** Optional query-only task instruction prefix (never applied to document vectors) */
+  queryInstruction?: string;
 }
 
 export interface RerankConfig {

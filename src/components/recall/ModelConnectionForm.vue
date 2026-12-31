@@ -15,7 +15,11 @@ const props = defineProps<{
 
 const { t } = useI18n();
 
+const NOVEL_RECALL_QUERY_INSTRUCTION =
+  'Given a story scene or clue query, retrieve relevant past plot summaries, character relationships, and foreshadowing';
+
 const isEmbedding = computed(() => props.service === 'embedding');
+const queryInstructionId = computed(() => `ttpr-recall-query-instruction-${props.service}`);
 const credential = computed(() =>
   isEmbedding.value
     ? props.recallUi.embeddingCredential.value
@@ -49,6 +53,9 @@ const draftDimensions = ref<string | number>(
     : String(props.recallUi.settings.embedding.dimensions),
 );
 const draftBatchSize = ref<number>(props.recallUi.settings.embedding.batchSize);
+const draftQueryInstruction = ref<string>(
+  props.recallUi.settings.embedding.queryInstruction ?? '',
+);
 const draftThreshold = ref<string | number>(
   props.recallUi.settings.rerank.threshold === null
     ? ''
@@ -71,6 +78,7 @@ watch(
     draftDimensions.value = emb.dimensions === null ? '' : String(emb.dimensions);
     draftBatchSize.value = emb.batchSize;
     draftUseProxy.value = emb.useProxy;
+    draftQueryInstruction.value = emb.queryInstruction ?? '';
   },
   { deep: true },
 );
@@ -129,18 +137,24 @@ function parseOptionalFloat(raw: string | number | null | undefined): number | n
 
 function commitConfig() {
   if (isEmbedding.value) {
+    const rawDimensions = parseOptionalInt(draftDimensions.value);
+    const dimensions = rawDimensions === null ? null : Math.min(65536, rawDimensions);
+    draftDimensions.value = dimensions === null ? '' : String(dimensions);
     const batch = Number.isFinite(draftBatchSize.value)
       ? Math.max(1, Math.min(128, Math.floor(draftBatchSize.value)))
       : props.recallUi.settings.embedding.batchSize;
     draftBatchSize.value = batch;
+    const queryInstruction = draftQueryInstruction.value.trim().slice(0, 500);
+    draftQueryInstruction.value = queryInstruction;
     void props.recallUi.updateSettings({
       embedding: {
         ...props.recallUi.settings.embedding,
         endpoint: draftEndpoint.value.trim(),
         model: draftModel.value.trim(),
-        dimensions: parseOptionalInt(draftDimensions.value),
+        dimensions,
         batchSize: batch,
         useProxy: draftUseProxy.value,
+        queryInstruction,
       },
     });
   } else {
@@ -156,6 +170,11 @@ function commitConfig() {
       },
     });
   }
+}
+
+function applyNovelQueryInstructionPreset() {
+  draftQueryInstruction.value = NOVEL_RECALL_QUERY_INSTRUCTION;
+  commitConfig();
 }
 
 function onRerankToggle(e: Event) {
@@ -322,10 +341,13 @@ function formatScores(scores: number[]): string {
             v-model="draftDimensions"
             type="number"
             min="1"
+            max="65536"
+            data-embedding-field="dimensions"
             class="ttpr-input ttpr-mono"
             :placeholder="t('recall.dimensionsPlaceholder')"
             @change="commitConfig"
           />
+          <span class="ttpr-recall-field-hint">{{ t('recall.dimensionsHint') }}</span>
         </label>
 
         <label class="ttpr-recall-field">
@@ -335,10 +357,38 @@ function formatScores(scores: number[]): string {
             type="number"
             min="1"
             max="128"
+            data-embedding-field="batchSize"
             class="ttpr-input ttpr-mono"
             @change="commitConfig"
           />
         </label>
+
+        <div class="ttpr-recall-field is-full">
+          <div class="ttpr-recall-label-row">
+            <label :for="queryInstructionId" class="ttpr-recall-field-label">
+              {{ t('recall.queryInstructionLabel') }}
+            </label>
+            <button
+              type="button"
+              class="ttpr-chip-btn ttpr-recall-preset-btn"
+              @click="applyNovelQueryInstructionPreset"
+            >
+              {{ t('recall.queryInstructionPresetBtn') }}
+            </button>
+          </div>
+          <textarea
+            :id="queryInstructionId"
+            v-model="draftQueryInstruction"
+            rows="2"
+            maxlength="500"
+            data-embedding-field="queryInstruction"
+            class="ttpr-input ttpr-recall-instruction-textarea"
+            :placeholder="t('recall.queryInstructionPlaceholder')"
+            spellcheck="false"
+            @change="commitConfig"
+          />
+          <span class="ttpr-recall-field-hint">{{ t('recall.queryInstructionHint') }}</span>
+        </div>
       </template>
 
       <template v-else>

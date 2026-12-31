@@ -8,6 +8,11 @@ export function normalizeModelEndpoint(raw: string, service: ModelServiceKind) {
   return base + (service === 'embedding' ? '/v1/embeddings' : '/v1/rerank');
 }
 
+export function formatQueryForEmbedding(query: string, instruction?: string): string {
+  const trimmed = instruction?.trim();
+  return trimmed ? `Instruct: ${trimmed}\nQuery: ${query}` : query;
+}
+
 export function computeModelFingerprint(config: Pick<EmbeddingConfig, 'endpoint' | 'model' | 'dimensions'>) {
   return computeContentHash(JSON.stringify([
     normalizeModelEndpoint(config.endpoint, 'embedding'), config.model.trim(), config.dimensions ?? 'auto',
@@ -73,14 +78,22 @@ async function batch(input: readonly string[], config: EmbeddingConfig, call: Mo
   }
 }
 
-export async function embedTexts(texts: readonly string[], config: EmbeddingConfig, call: ModelCall) {
+export async function embedTexts(
+  texts: readonly string[],
+  config: EmbeddingConfig,
+  call: ModelCall,
+  role: 'document' | 'query' = 'document',
+) {
+  const prepared = role === 'query'
+    ? texts.map(text => formatQueryForEmbedding(text, config.queryInstruction))
+    : texts;
   const size = Math.max(1, Math.trunc(config.batchSize || 10));
   const result: Float32Array[] = [];
   let dimensions = config.dimensions;
-  await withinBudget(call, signal => parallelFor(Math.ceil(texts.length / size), 2, async index => {
+  await withinBudget(call, signal => parallelFor(Math.ceil(prepared.length / size), 2, async index => {
     checkBudget({ ...call, signal });
     const offset = index * size;
-    const vectors = await batch(texts.slice(offset, offset + size), config, { ...call, signal });
+    const vectors = await batch(prepared.slice(offset, offset + size), config, { ...call, signal });
     dimensions ??= vectors[0].length;
     if (vectors[0].length !== dimensions) throw new RecallError('dimension-mismatch-rebuild');
     vectors.forEach((vector, i) => { result[offset + i] = vector; });

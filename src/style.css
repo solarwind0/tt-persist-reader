@@ -2782,6 +2782,36 @@
   color: var(--ttpr-text-muted);
 }
 
+#tt-persist-reader-root .ttpr-recall-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+#tt-persist-reader-root .ttpr-recall-preset-btn {
+  padding: 2px 8px;
+  font-size: 11px;
+  line-height: 1.35;
+  border-color: var(--ttpr-accent-border);
+  background: var(--ttpr-accent-soft);
+  color: var(--ttpr-accent);
+}
+
+#tt-persist-reader-root .ttpr-recall-preset-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ttpr-accent) 18%, transparent);
+  border-color: var(--ttpr-accent);
+  color: var(--ttpr-accent);
+}
+
+#tt-persist-reader-root .ttpr-recall-instruction-textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 54px;
+  line-height: 1.45;
+}
+
 #tt-persist-reader-root .ttpr-recall-detected-box {
   padding: 7px 10px;
   border-radius: var(--ttpr-radius-sm);

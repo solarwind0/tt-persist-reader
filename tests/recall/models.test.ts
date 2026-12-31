@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { computeModelFingerprint, DEFAULT_RECALL_SETTINGS, normalizeModelEndpoint } from '../../src/recall';
+import {
+  computeModelFingerprint, DEFAULT_RECALL_SETTINGS, formatQueryForEmbedding, normalizeModelEndpoint,
+} from '../../src/recall';
 import { embedTexts, type ModelCall } from '../../src/recall/embedding';
 import { rerankDocuments } from '../../src/recall/reranker';
 
@@ -20,13 +22,26 @@ describe('model configuration', () => {
       }
     }
   });
-  it('isolates dimensions and model but ignores batch settings and endpoint aliases', () => {
+  it('isolates dimensions and model but ignores batch settings, endpoint aliases, and queryInstruction', () => {
     const id = computeModelFingerprint(embedding);
     expect(id).toMatch(/^[a-f0-9]{16}$/);
-    const alias = { ...embedding, batchSize: 1, model: ' ' + embedding.model, endpoint: embedding.endpoint + '/embeddings/' };
+    const alias = {
+      ...embedding,
+      batchSize: 1,
+      model: ' ' + embedding.model,
+      endpoint: embedding.endpoint + '/embeddings/',
+      queryInstruction: 'Given a story scene, retrieve relevant past plot summaries',
+    };
     expect(computeModelFingerprint(alias)).toBe(id);
     expect(computeModelFingerprint({ ...embedding, dimensions: null })).not.toBe(id);
     expect(computeModelFingerprint({ ...embedding, model: 'new' })).not.toBe(id);
+  });
+  it('formats query-only instructions cleanly and returns raw query when instruction is empty', () => {
+    expect(formatQueryForEmbedding('ancient lighthouse')).toBe('ancient lighthouse');
+    expect(formatQueryForEmbedding('ancient lighthouse', '')).toBe('ancient lighthouse');
+    expect(formatQueryForEmbedding('ancient lighthouse', '   \n\t  ')).toBe('ancient lighthouse');
+    expect(formatQueryForEmbedding('ancient lighthouse', '  Retrieve past clues  '))
+      .toBe('Instruct: Retrieve past clues\nQuery: ancient lighthouse');
   });
 });
 
@@ -73,6 +88,28 @@ describe('embedding transport', () => {
       await expect(embedTexts(['a', 'b'], embedding, call(async () => ({ data: [valid, row] })))).rejects.toThrow();
     }
     await expect(embedTexts(['a'], embedding, call(async () => ({ data: [] })))).rejects.toThrow('count');
+  });
+  it('applies queryInstruction only for query role and leaves document embeddings untouched', async () => {
+    const seen: string[][] = [];
+    const mock = call(async (_service, request) => {
+      const inputs = request.body.input as string[];
+      seen.push(inputs);
+      return { data: inputs.map((_, index) => ({ index, embedding: [1, 0] })) };
+    });
+    const instructed = { ...embedding, queryInstruction: '  Find story foreshadowing  ' };
+    await embedTexts(['doc line 1', 'doc line 2'], instructed, mock);
+    await embedTexts(['doc line 3'], instructed, mock, 'document');
+    await embedTexts(['query A', 'query B'], instructed, mock, 'query');
+    await embedTexts(['raw query'], { ...embedding, queryInstruction: '   ' }, mock, 'query');
+    expect(seen).toEqual([
+      ['doc line 1', 'doc line 2'],
+      ['doc line 3'],
+      [
+        'Instruct: Find story foreshadowing\nQuery: query A',
+        'Instruct: Find story foreshadowing\nQuery: query B',
+      ],
+      ['raw query'],
+    ]);
   });
 });
 

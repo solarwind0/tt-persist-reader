@@ -22,9 +22,25 @@ describe('schema normalization', () => {
       push: { tailLines: 1, timeoutMs: 4000, queryMode: 'combined' }, pull: { topK: 10 },
       embedding: { dimensions: null, batchSize: 1 }, rerank: { threshold: 1 } });
     const merged = mergeRecallSettings(config, { embedding: { model: ' x ', apiKey: 'secret' }, apiKey: 'secret' });
-    expect(merged.embedding).toMatchObject({ model: 'x', dimensions: null, batchSize: 1 });
+    expect(merged.embedding).toMatchObject({ model: 'x', dimensions: null, batchSize: 1, queryInstruction: '' });
     expect(JSON.stringify(merged)).not.toContain('secret');
     expect(config.embedding.model).not.toBe('x');
+  });
+
+  it('normalizes embedding.queryInstruction by trimming, clamping to 500 code points, and defaulting to empty', () => {
+    expect(DEFAULT_RECALL_SETTINGS.embedding.queryInstruction).toBe('');
+    expect(normalizeRecallSettings({ embedding: { queryInstruction: '  Retrieve past clues  ' } }).embedding.queryInstruction)
+      .toBe('Retrieve past clues');
+    expect(normalizeRecallSettings({ embedding: { queryInstruction: 123 } }).embedding.queryInstruction).toBe('');
+    const oversized = '  ' + '🌲'.repeat(520) + '  ';
+    const clamped = normalizeRecallSettings({ embedding: { queryInstruction: oversized } }).embedding.queryInstruction!;
+    expect(Array.from(clamped)).toHaveLength(500);
+    expect(clamped).toBe('🌲'.repeat(500));
+    const cleared = mergeRecallSettings(
+      normalizeRecallSettings({ embedding: { queryInstruction: 'Keep me' } }),
+      { embedding: { queryInstruction: '   ' } },
+    );
+    expect(cleared.embedding.queryInstruction).toBe('');
   });
 });
 

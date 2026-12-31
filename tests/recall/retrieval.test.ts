@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
-import { fuseRrf, parseSummaryDocument, scoreBm25, selectWithRoundRobin, tokenizeChineseText } from '../../src/recall';
+import {
+  fuseRrf, parseSummaryDocument, renderChronologicalBlocks, scoreBm25, selectWithRoundRobin, tokenizeChineseText,
+} from '../../src/recall';
 
 function documentOf(lines: string[]) {
   return parseSummaryDocument(lines.join('\n'), {
@@ -38,14 +40,36 @@ describe('fusion and selection', () => {
   const doc = documentOf(['前文', '', '重复', '邻居', '重复', '最近', '禁入']);
   const list = (...indexes: number[]) => indexes.map(index => ({ entry: doc.entries[index], score: 1 }));
   const options = { topK: 2, contextLines: 1, excludeRecentLines: 2, maxTotalHits: 2, maxTotalChars: 100 };
-  it('uses one-based ranks, top 40 per channel and top 16 for reranking', () => {
+  it('uses one-based ranks with default pool (perLeg=40, rerank=20) and scales dynamically with topK', () => {
     const hits = fuseRrf(list(0, 1), list(1, 3));
     expect(hits[0].score).toMatchObject({ rrf: 1 / 62 + 1 / 61, bm25Rank: 1, vectorRank: 2 });
     expect(hits[1].score.rrf).toBe(1 / 61);
-    const all = documentOf(Array.from({ length: 50 }, (_, i) => String(i))).entries.map(entry => ({ entry, score: 1 }));
-    const top = fuseRrf(all, [all[40]]);
-    expect(top).toHaveLength(16);
-    expect(top.find(hit => hit.entry.ordinal === 41)?.score.vectorRank).toBeUndefined();
+
+    const all = documentOf(Array.from({ length: 150 }, (_, i) => `entry-${i + 1}`)).entries
+      .map(entry => ({ entry, score: 1 }));
+
+    // Default topK = 5 -> rerankLimit = 20, perLegLimit = 40
+    const defaultTop = fuseRrf(all, [all[39], all[40]]);
+    expect(defaultTop).toHaveLength(20);
+    expect(defaultTop.find(hit => hit.entry.ordinal === 40)?.score.vectorRank).toBe(40);
+    expect(defaultTop.find(hit => hit.entry.ordinal === 41)?.score.vectorRank).toBeUndefined();
+
+    // topK = 10 -> rerankLimit = 30, perLegLimit = 60
+    const top10 = fuseRrf(all, [all[59], all[60]], 0, 10);
+    expect(top10).toHaveLength(30);
+    expect(top10.find(hit => hit.entry.ordinal === 60)?.score.vectorRank).toBe(60);
+    expect(top10.find(hit => hit.entry.ordinal === 61)?.score.vectorRank).toBeUndefined();
+
+    // topK = 20 -> rerankLimit = 60, perLegLimit = 120
+    const top20 = fuseRrf(all, [all[119], all[120]], 0, 20);
+    expect(top20).toHaveLength(60);
+    expect(top20.find(hit => hit.entry.ordinal === 120)?.score.vectorRank).toBe(120);
+    expect(top20.find(hit => hit.entry.ordinal === 121)?.score.vectorRank).toBeUndefined();
+
+    // High topK caps cleanly at rerankLimit = 60, perLegLimit = 120
+    const top30 = fuseRrf(all, [all[119], all[120]], 0, 30);
+    expect(top30).toHaveLength(60);
+    expect(top30.find(hit => hit.entry.ordinal === 121)?.score.vectorRank).toBeUndefined();
   });
   it('deduplicates by logical position, merges per-query evidence and respects exclusion for neighbours', () => {
     const hits = selectWithRoundRobin([fuseRrf(list(1, 0), []), fuseRrf(list(1, 3, 4), [])], doc.logicalLines, options);
@@ -65,15 +89,107 @@ describe('fusion and selection', () => {
     expect(select(0.6)).toHaveLength(1);
     expect(select(0.7)).toEqual([]);
   });
-  it('merges chunks to full logical lines and truncates including context separators', () => {
+  it('merges chunks to full logical lines, truncates only first hit if alone over budget, and never slices neighbors', () => {
     const long = documentOf(['before', '🌲'.repeat(201), 'after']);
     const ranking = fuseRrf(long.entries.slice(1, 3).map(entry => ({ entry, score: 1 })), []);
-    for (const maxTotalChars of [1, 200, 201, 202, 205, 210]) {
+    for (const maxTotalChars of [1, 200, 201, 202, 205, 210, 214]) {
       const hits = selectWithRoundRobin([ranking], long.logicalLines, { ...options, excludeRecentLines: 0, maxTotalChars });
       expect(hits).toHaveLength(1);
       expect(hits[0].text).toBe('🌲'.repeat(Math.min(201, maxTotalChars)));
       const text = hits.flatMap(hit => [...hit.contextBefore, hit.text, ...hit.contextAfter]).join('\n');
       expect([...text].length).toBeLessThanOrEqual(maxTotalChars);
     }
+    // 205 leaves 4 chars: neither 'before' (6+1=7) nor 'after' (5+1=6) fits -> never sliced into fragments!
+    const tight = selectWithRoundRobin([ranking], long.logicalLines, { ...options, excludeRecentLines: 0, maxTotalChars: 205 });
+    expect(tight[0].contextBefore).toEqual([]);
+    expect(tight[0].contextAfter).toEqual([]);
+    // 210 leaves 9 chars: 'before' (7) fits whole, remaining 2 < 'after' (6) -> 'after' skipped cleanly
+    const partialCtx = selectWithRoundRobin([ranking], long.logicalLines, { ...options, excludeRecentLines: 0, maxTotalChars: 210 });
+    expect(partialCtx[0].contextBefore).toEqual(['before']);
+    expect(partialCtx[0].contextAfter).toEqual([]);
+    // 214 leaves 13 chars: both 'before' (7) and 'after' (6) fit whole
+    const fullCtx = selectWithRoundRobin([ranking], long.logicalLines, { ...options, excludeRecentLines: 0, maxTotalChars: 214 });
+    expect(fullCtx[0].contextBefore).toEqual(['before']);
+    expect(fullCtx[0].contextAfter).toEqual(['after']);
+  });
+
+  it('never slices subsequent hits mid-sentence and skips oversized hits cleanly', () => {
+    const sample = documentOf([
+      'First complete hit line.', // 24 chars
+      'Second hit line is way too long to fit inside the remaining character budget cleanly.', // 85 chars
+      'Short third hit.', // 16 chars
+    ]);
+    const ranking = fuseRrf(sample.entries.map(entry => ({ entry, score: 1 })), []);
+    // Budget 45: first hit (24) fits, second (85+1=86) skipped whole, third (16+1=17 <= 21) admitted whole!
+    const hits = selectWithRoundRobin([ranking], sample.logicalLines, {
+      topK: 2, contextLines: 0, excludeRecentLines: 0, maxTotalHits: 3, maxTotalChars: 45,
+    });
+    expect(hits.map(hit => hit.text)).toEqual(['First complete hit line.', 'Short third hit.']);
+
+    // Budget 30: first hit (24) fits, remaining 6 fits neither second nor third -> only first hit returned intact
+    const single = selectWithRoundRobin([ranking], sample.logicalLines, {
+      topK: 3, contextLines: 0, excludeRecentLines: 0, maxTotalHits: 3, maxTotalChars: 30,
+    });
+    expect(single.map(hit => hit.text)).toEqual(['First complete hit line.']);
+  });
+
+  it('stops directional neighbor expansion when a closer neighbor exceeds budget so no gaps leak into context', () => {
+    const sample = documentOf([
+      'far-before', // 10 chars (ord 1)
+      'x'.repeat(120), // 120 chars (ord 2)
+      'core-hit', // 8 chars (ord 3)
+      'near-after', // 10 chars (ord 4)
+    ]);
+    const ranking = fuseRrf([{ entry: sample.entries[2], score: 1 }], []);
+    const hits = selectWithRoundRobin([ranking], sample.logicalLines, {
+      topK: 1, contextLines: 2, excludeRecentLines: 0, maxTotalHits: 1, maxTotalChars: 40,
+    });
+    expect(hits[0].contextBefore).toEqual([]);
+    expect(hits[0].contextAfter).toEqual(['near-after']);
+  });
+
+  it('renders chronological contiguous blocks, deduplicates overlapping neighbors, and preserves physical line numbers', () => {
+    const rawLines = Array.from({ length: 45 }, (_, i) => `Story line ${i + 1}`);
+    const fullDoc = documentOf(rawLines);
+    const hits = [
+      // Relevance order deliberately puts line 40 BEFORE lines 12 and 10
+      {
+        lineNo: 40, ordinal: 40, text: 'Story line 40',
+        matchedQueries: [0], scores: [], contextBefore: [], contextAfter: [],
+      },
+      {
+        lineNo: 12, ordinal: 12, text: 'Story line 12',
+        matchedQueries: [0], scores: [], contextBefore: ['Story line 11'], contextAfter: [],
+      },
+      {
+        lineNo: 10, ordinal: 10, text: 'Story line 10',
+        matchedQueries: [1], scores: [], contextBefore: [], contextAfter: ['Story line 11'],
+      },
+    ];
+    expect(renderChronologicalBlocks(hits, fullDoc.logicalLines)).toBe([
+      '[L10-L12]',
+      'Story line 10',
+      'Story line 11',
+      'Story line 12',
+      '',
+      '[L40]',
+      'Story line 40',
+    ].join('\n'));
+    expect(renderChronologicalBlocks([], fullDoc.logicalLines)).toBe('');
+
+    // Verify physical lineNo headers when blank lines separate logical ordinals
+    const gapped = documentOf(['Line A', '', 'Line B', 'Line C', '', 'Line D']);
+    // logicalLines: ord 1 -> L1, ord 2 -> L3, ord 3 -> L4, ord 4 -> L6
+    const gappedHits = selectWithRoundRobin(
+      [fuseRrf([{ entry: gapped.entries[1], score: 1 }], [])],
+      gapped.logicalLines,
+      { topK: 1, contextLines: 1, excludeRecentLines: 0, maxTotalHits: 1, maxTotalChars: 200 },
+    );
+    expect(renderChronologicalBlocks(gappedHits, gapped.logicalLines)).toBe([
+      '[L1-L4]',
+      'Line A',
+      'Line B',
+      'Line C',
+    ].join('\n'));
   });
 });

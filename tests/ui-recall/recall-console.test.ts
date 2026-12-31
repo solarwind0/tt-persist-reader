@@ -78,6 +78,7 @@ function makeDefaultRecallSettings(): RecallSettings {
       dimensions: 1024,
       batchSize: 16,
       useProxy: true,
+      queryInstruction: '',
     },
     rerank: {
       enabled: true,
@@ -911,5 +912,174 @@ describe('RecallSettings configuration controls', () => {
         rerank: expect.objectContaining({ threshold: 0.45 }),
       }),
     );
+  });
+
+  it('persists Push Recall numeric inputs and clamps/syncs displayed values cleanly', async () => {
+    const { port, spies } = makeMockRecallUi();
+    const { el } = mountWithRecall(RecallConsole, { recallUi: port }, port);
+
+    expect(el.textContent).toContain(enMessages['recall.pushBudgetHint']);
+
+    const pushCases: Array<[string, string, number]> = [
+      ['tailLines', '12', 12],
+      ['userMaxChars', '1200', 1200],
+      ['excludeRecentLines', '45', 45],
+      ['timeoutMs', '5200', 5200],
+      ['topK', '9', 9],
+      ['contextLines', '2', 2],
+      ['maxChars', '4800', 4800],
+    ];
+
+    for (const [field, rawValue, expected] of pushCases) {
+      spies.updateSettings.mockClear();
+      const input = el.querySelector<HTMLInputElement>(`input[data-push-field="${field}"]`)!;
+      expect(input).toBeTruthy();
+      input.value = rawValue;
+      input.dispatchEvent(new Event('change'));
+      await nextTick();
+      await Promise.resolve();
+      expect(spies.updateSettings).toHaveBeenCalledTimes(1);
+      expect(spies.updateSettings).toHaveBeenCalledWith({
+        push: expect.objectContaining({ [field]: expected }),
+      });
+      expect(port.settings.push[field as keyof typeof port.settings.push]).toBe(expected);
+      expect(input.value).toBe(String(expected));
+    }
+
+    // Clamping out-of-range value syncs displayed input value back to clamped bound
+    spies.updateSettings.mockClear();
+    const topKInput = el.querySelector<HTMLInputElement>('input[data-push-field="topK"]')!;
+    topKInput.value = '99';
+    topKInput.dispatchEvent(new Event('change'));
+    await nextTick();
+    await Promise.resolve();
+    expect(spies.updateSettings).toHaveBeenCalledWith({
+      push: expect.objectContaining({ topK: 20 }),
+    });
+    expect(topKInput.value).toBe('20');
+
+    // Empty / invalid input restores saved value without calling updateSettings
+    spies.updateSettings.mockClear();
+    topKInput.value = '';
+    topKInput.dispatchEvent(new Event('change'));
+    await nextTick();
+    expect(spies.updateSettings).not.toHaveBeenCalled();
+    expect(topKInput.value).toBe('20');
+  });
+
+  it('persists Pull Tool numeric inputs and aligns window bounds to max 500', async () => {
+    const { port, spies } = makeMockRecallUi();
+    const { el } = mountWithRecall(RecallConsole, { recallUi: port }, port);
+
+    expect(el.textContent).toContain(enMessages['recall.pullBudgetHint']);
+
+    const pullCases: Array<[string, string, number]> = [
+      ['topK', '8', 8],
+      ['excludeRecentLines', '25', 25],
+      ['contextLines', '3', 3],
+      ['maxTotalHits', '24', 24],
+      ['maxTotalChars', '9600', 9600],
+    ];
+
+    for (const [field, rawValue, expected] of pullCases) {
+      spies.updateSettings.mockClear();
+      const input = el.querySelector<HTMLInputElement>(`input[data-pull-field="${field}"]`)!;
+      expect(input).toBeTruthy();
+      input.value = rawValue;
+      input.dispatchEvent(new Event('change'));
+      await nextTick();
+      await Promise.resolve();
+      expect(spies.updateSettings).toHaveBeenCalledTimes(1);
+      expect(spies.updateSettings).toHaveBeenCalledWith({
+        pull: expect.objectContaining({ [field]: expected }),
+      });
+      expect(port.settings.pull[field as keyof typeof port.settings.pull]).toBe(expected);
+      expect(input.value).toBe(String(expected));
+    }
+
+    // Window inputs declare max="500" and clamp to 1..500 while syncing DOM value
+    const winFrom = el.querySelector<HTMLInputElement>('input[data-window-field="from"]')!;
+    const winTo = el.querySelector<HTMLInputElement>('input[data-window-field="to"]')!;
+    expect(winFrom.getAttribute('max')).toBe('500');
+    expect(winTo.getAttribute('max')).toBe('500');
+
+    spies.updateSettings.mockClear();
+    winTo.value = '999';
+    winTo.dispatchEvent(new Event('change'));
+    await nextTick();
+    await Promise.resolve();
+    expect(spies.updateSettings).toHaveBeenCalledWith({
+      window: expect.objectContaining({ to: 500 }),
+    });
+    expect(winTo.value).toBe('500');
+  });
+
+  it('clears dimensions to null, renders dimensions/query-instruction hints, and applies the novel recall preset', async () => {
+    const { port, spies } = makeMockRecallUi();
+    const { el } = mountWithRecall(RecallConsole, { recallUi: port }, port);
+
+    const embCard = el.querySelector<HTMLElement>('[data-service="embedding"]')!;
+    const rrCard = el.querySelector<HTMLElement>('[data-service="rerank"]')!;
+
+    // Embedding displays dimensions & query instruction hints; Rerank does not render query instruction
+    expect(embCard.textContent).toContain(enMessages['recall.dimensionsHint']);
+    expect(embCard.textContent).toContain(enMessages['recall.queryInstructionHint']);
+    expect(rrCard.querySelector('[data-embedding-field="queryInstruction"]')).toBeNull();
+
+    // Clearing dimensions sends dimensions: null via updateSettings
+    const dimInput = embCard.querySelector<HTMLInputElement>(
+      'input[data-embedding-field="dimensions"]',
+    )!;
+    expect(dimInput.value).toBe('1024');
+    dimInput.value = '';
+    dimInput.dispatchEvent(new Event('input'));
+    dimInput.dispatchEvent(new Event('change'));
+    await nextTick();
+    expect(spies.updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        embedding: expect.objectContaining({ dimensions: null }),
+      }),
+    );
+    expect(port.settings.embedding.dimensions).toBeNull();
+
+    // Clicking the one-click preset button populates the English novel-recall instruction and persists immediately
+    spies.updateSettings.mockClear();
+    const presetBtn = embCard.querySelector<HTMLButtonElement>('.ttpr-recall-preset-btn')!;
+    const instructionTextarea = embCard.querySelector<HTMLTextAreaElement>(
+      'textarea[data-embedding-field="queryInstruction"]',
+    )!;
+    expect(presetBtn.textContent?.trim()).toBe(enMessages['recall.queryInstructionPresetBtn']);
+    expect(instructionTextarea.value).toBe('');
+
+    const expectedPreset =
+      'Given a story scene or clue query, retrieve relevant past plot summaries, character relationships, and foreshadowing';
+    presetBtn.click();
+    await nextTick();
+
+    expect(instructionTextarea.value).toBe(expectedPreset);
+    expect(spies.updateSettings).toHaveBeenCalledTimes(1);
+    expect(spies.updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        embedding: expect.objectContaining({
+          queryInstruction: expectedPreset,
+        }),
+      }),
+    );
+    expect(port.settings.embedding.queryInstruction).toBe(expectedPreset);
+
+    // Manually editing queryInstruction and firing change persists the custom text
+    spies.updateSettings.mockClear();
+    instructionTextarea.value = '  Custom recall prompt  ';
+    instructionTextarea.dispatchEvent(new Event('input'));
+    instructionTextarea.dispatchEvent(new Event('change'));
+    await nextTick();
+    expect(spies.updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        embedding: expect.objectContaining({
+          queryInstruction: 'Custom recall prompt',
+        }),
+      }),
+    );
+    expect(instructionTextarea.value).toBe('Custom recall prompt');
   });
 });

@@ -244,6 +244,7 @@ export interface Messages {
   'recall.pushTopK': string;
   'recall.pushContextLines': string;
   'recall.pushMaxChars': string;
+  'recall.pushBudgetHint': string;
 
   'recall.pullSection': string;
   'recall.pullEnable': string;
@@ -253,6 +254,7 @@ export interface Messages {
   'recall.pullContextLines': string;
   'recall.pullMaxTotalHits': string;
   'recall.pullMaxTotalChars': string;
+  'recall.pullBudgetHint': string;
   'recall.pullAllowCustomPath': string;
 
   'recall.embeddingTitle': string;
@@ -263,6 +265,11 @@ export interface Messages {
   'recall.modelLabel': string;
   'recall.dimensionsLabel': string;
   'recall.dimensionsPlaceholder': string;
+  'recall.dimensionsHint': string;
+  'recall.queryInstructionLabel': string;
+  'recall.queryInstructionPresetBtn': string;
+  'recall.queryInstructionPlaceholder': string;
+  'recall.queryInstructionHint': string;
   'recall.batchSizeLabel': string;
   'recall.thresholdLabel': string;
   'recall.thresholdPlaceholder': string;

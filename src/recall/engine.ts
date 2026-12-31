@@ -9,7 +9,7 @@ import { fillIndex, openIndex, uniqueEntries, type IndexSession } from './index-
 import { validateSummaryFilePath } from './path-resolver';
 import { rerankDocuments } from './reranker';
 import { fuseRrf, type FusedEntry } from './rrf';
-import { selectWithRoundRobin } from './selection';
+import { renderChronologicalBlocks, selectWithRoundRobin } from './selection';
 import { startTrace, traceCopy } from './trace-store';
 import { createVectorStore } from './vector-store';
 import { sanitizeMacroOutput } from './window';
@@ -100,7 +100,7 @@ export function createRecallEngine(host: RecallHostPort) {
       const bmStart = performance.now();
       const score = buildBm25Index(entries);
       const lexical = queries.map(query => score(query));
-      rankings = lexical.map((list, i) => fuseRrf([], list, i));
+      rankings = lexical.map((list, i) => fuseRrf([], list, i, request.topK));
       trace.timings.bm25Ms = performance.now() - bmStart;
       checkBudget(task);
 
@@ -113,7 +113,7 @@ export function createRecallEngine(host: RecallHostPort) {
         else if (await host.hasCredential('embedding')) {
           const session = await openIndex(current.store, current.epoch, source.stableChatId, settings.embedding);
           for (const hash of uniqueEntries(entries).keys()) if (session.vectors.has(hash)) trace.cacheHits++;
-          const vectors = await embedTexts(queries, settings.embedding, call);
+          const vectors = await embedTexts(queries, settings.embedding, call, 'query');
           session.dimensions ??= vectors[0].length;
           if (vectors[0].length !== session.dimensions) throw new RecallError('dimension-mismatch-rebuild');
           try {
@@ -126,7 +126,7 @@ export function createRecallEngine(host: RecallHostPort) {
             reasons.add(reasonOf(error, 'index-incomplete'));
           }
           checkBudget(task);
-          rankings = lexical.map((list, i) => fuseRrf(rankVectors(vectors[i], entries, session), list, i));
+          rankings = lexical.map((list, i) => fuseRrf(rankVectors(vectors[i], entries, session), list, i, request.topK));
         } else reasons.add('embedding-unconfigured');
       } catch (error) {
         reasons.add(reasonOf(error, 'embedding-failed'));
@@ -173,7 +173,9 @@ export function createRecallEngine(host: RecallHostPort) {
       }
       trace.hits = selectWithRoundRobin(rankings, document.logicalLines, request, rerank.enabled ? rerank.threshold : null);
     }
-    const renderedText = sanitizeMacroOutput(trace.hits.flatMap(hit => [...hit.contextBefore, hit.text, ...hit.contextAfter]).join('\n'));
+    const renderedText = sanitizeMacroOutput(
+      document ? renderChronologicalBlocks(trace.hits, document.logicalLines) : '',
+    );
     trace.renderedPreview = renderedText;
     trace.reasons = [...reasons];
     const partial = reasons.size > 0 && !reasons.has('no-document') && status !== 'skipped';

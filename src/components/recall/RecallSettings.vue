@@ -46,12 +46,35 @@ const detectedPathSummary = computed(() => {
 });
 
 function readInt(e: Event, min: number, max?: number): number | null {
-  const raw = Number((e.target as HTMLInputElement).value);
+  const rawStr = (e.target as HTMLInputElement).value.trim();
+  if (!rawStr) return null;
+  const raw = Number(rawStr);
   if (!Number.isFinite(raw)) return null;
   let val = Math.floor(raw);
   if (val < min) val = min;
   if (max !== undefined && val > max) val = max;
   return val;
+}
+
+async function commitIntInput(
+  e: Event,
+  min: number,
+  max: number,
+  readCurrent: () => number,
+  save: (val: number) => Promise<void>,
+) {
+  const input = e.target as HTMLInputElement;
+  const val = readInt(e, min, max);
+  if (val === null) {
+    input.value = String(readCurrent());
+    return;
+  }
+  input.value = String(val);
+  try {
+    await save(val);
+  } finally {
+    input.value = String(readCurrent());
+  }
 }
 
 function onToggleMaster(e: Event) {
@@ -79,19 +102,29 @@ function onToggleWindow(e: Event) {
 }
 
 function onWindowFrom(e: Event) {
-  const val = readInt(e, 1, 5000);
-  if (val === null) return;
-  void props.recallUi.updateSettings({
-    window: { ...props.recallUi.settings.window, from: val },
-  });
+  void commitIntInput(
+    e,
+    1,
+    500,
+    () => props.recallUi.settings.window.from,
+    (val) =>
+      props.recallUi.updateSettings({
+        window: { ...props.recallUi.settings.window, from: val },
+      }),
+  );
 }
 
 function onWindowTo(e: Event) {
-  const val = readInt(e, 1, 5000);
-  if (val === null) return;
-  void props.recallUi.updateSettings({
-    window: { ...props.recallUi.settings.window, to: val },
-  });
+  void commitIntInput(
+    e,
+    1,
+    500,
+    () => props.recallUi.settings.window.to,
+    (val) =>
+      props.recallUi.updateSettings({
+        window: { ...props.recallUi.settings.window, to: val },
+      }),
+  );
 }
 
 function onTogglePush(e: Event) {
@@ -109,17 +142,21 @@ function onPushQueryMode(e: Event) {
 }
 
 function onPushNumber(
+  e: Event,
   field: 'tailLines' | 'userMaxChars' | 'excludeRecentLines' | 'timeoutMs' | 'topK' | 'contextLines' | 'maxChars',
   min: number,
-  max?: number,
+  max: number,
 ) {
-  return (e: Event) => {
-    const val = readInt(e, min, max);
-    if (val === null) return;
-    void props.recallUi.updateSettings({
-      push: { ...props.recallUi.settings.push, [field]: val },
-    });
-  };
+  void commitIntInput(
+    e,
+    min,
+    max,
+    () => props.recallUi.settings.push[field],
+    (val) =>
+      props.recallUi.updateSettings({
+        push: { ...props.recallUi.settings.push, [field]: val },
+      }),
+  );
 }
 
 function onTogglePull(e: Event) {
@@ -137,17 +174,21 @@ function onPullAllowCustomPath(e: Event) {
 }
 
 function onPullNumber(
+  e: Event,
   field: 'topK' | 'excludeRecentLines' | 'contextLines' | 'maxTotalHits' | 'maxTotalChars',
   min: number,
-  max?: number,
+  max: number,
 ) {
-  return (e: Event) => {
-    const val = readInt(e, min, max);
-    if (val === null) return;
-    void props.recallUi.updateSettings({
-      pull: { ...props.recallUi.settings.pull, [field]: val },
-    });
-  };
+  void commitIntInput(
+    e,
+    min,
+    max,
+    () => props.recallUi.settings.pull[field],
+    (val) =>
+      props.recallUi.updateSettings({
+        pull: { ...props.recallUi.settings.pull, [field]: val },
+      }),
+  );
 }
 </script>
 
@@ -320,6 +361,8 @@ function onPullNumber(
             <input
               type="number"
               min="1"
+              max="500"
+              data-window-field="from"
               class="ttpr-input ttpr-mono"
               :value="recallUi.settings.window.from"
               @change="onWindowFrom"
@@ -331,6 +374,8 @@ function onPullNumber(
             <input
               type="number"
               min="1"
+              max="500"
+              data-window-field="to"
               class="ttpr-input ttpr-mono"
               :value="recallUi.settings.window.to"
               @change="onWindowTo"
@@ -378,9 +423,10 @@ function onPullNumber(
               type="number"
               min="1"
               max="50"
+              data-push-field="tailLines"
               class="ttpr-input ttpr-mono"
               :value="recallUi.settings.push.tailLines"
-              @change="onPushNumber('tailLines', 1, 50)"
+              @change="onPushNumber($event, 'tailLines', 1, 50)"
             />
           </label>
 
@@ -390,9 +436,10 @@ function onPullNumber(
               type="number"
               min="50"
               max="4000"
+              data-push-field="userMaxChars"
               class="ttpr-input ttpr-mono"
               :value="recallUi.settings.push.userMaxChars"
-              @change="onPushNumber('userMaxChars', 50, 4000)"
+              @change="onPushNumber($event, 'userMaxChars', 50, 4000)"
             />
           </label>
 
@@ -402,9 +449,10 @@ function onPullNumber(
               type="number"
               min="0"
               max="500"
+              data-push-field="excludeRecentLines"
               class="ttpr-input ttpr-mono"
               :value="recallUi.settings.push.excludeRecentLines"
-              @change="onPushNumber('excludeRecentLines', 0, 500)"
+              @change="onPushNumber($event, 'excludeRecentLines', 0, 500)"
             />
           </label>
 
@@ -415,9 +463,10 @@ function onPullNumber(
               min="500"
               max="60000"
               step="100"
+              data-push-field="timeoutMs"
               class="ttpr-input ttpr-mono"
               :value="recallUi.settings.push.timeoutMs"
-              @change="onPushNumber('timeoutMs', 500, 60000)"
+              @change="onPushNumber($event, 'timeoutMs', 500, 60000)"
             />
           </label>
 
@@ -427,9 +476,10 @@ function onPullNumber(
               type="number"
               min="1"
               max="20"
+              data-push-field="topK"
               class="ttpr-input ttpr-mono"
               :value="recallUi.settings.push.topK"
-              @change="onPushNumber('topK', 1, 20)"
+              @change="onPushNumber($event, 'topK', 1, 20)"
             />
           </label>
 
@@ -439,9 +489,10 @@ function onPullNumber(
               type="number"
               min="0"
               max="3"
+              data-push-field="contextLines"
               class="ttpr-input ttpr-mono"
               :value="recallUi.settings.push.contextLines"
-              @change="onPushNumber('contextLines', 0, 3)"
+              @change="onPushNumber($event, 'contextLines', 0, 3)"
             />
           </label>
 
@@ -452,12 +503,15 @@ function onPullNumber(
               min="100"
               max="20000"
               step="100"
+              data-push-field="maxChars"
               class="ttpr-input ttpr-mono"
               :value="recallUi.settings.push.maxChars"
-              @change="onPushNumber('maxChars', 100, 20000)"
+              @change="onPushNumber($event, 'maxChars', 100, 20000)"
             />
           </label>
         </div>
+
+        <div class="ttpr-recall-field-hint">{{ t('recall.pushBudgetHint') }}</div>
       </section>
 
       <!-- Pull Tool search_summaries -->
@@ -489,9 +543,10 @@ function onPullNumber(
               type="number"
               min="1"
               max="10"
+              data-pull-field="topK"
               class="ttpr-input ttpr-mono"
               :value="recallUi.settings.pull.topK"
-              @change="onPullNumber('topK', 1, 10)"
+              @change="onPullNumber($event, 'topK', 1, 10)"
             />
           </label>
 
@@ -501,9 +556,10 @@ function onPullNumber(
               type="number"
               min="0"
               max="500"
+              data-pull-field="excludeRecentLines"
               class="ttpr-input ttpr-mono"
               :value="recallUi.settings.pull.excludeRecentLines"
-              @change="onPullNumber('excludeRecentLines', 0, 500)"
+              @change="onPullNumber($event, 'excludeRecentLines', 0, 500)"
             />
           </label>
 
@@ -513,9 +569,10 @@ function onPullNumber(
               type="number"
               min="0"
               max="3"
+              data-pull-field="contextLines"
               class="ttpr-input ttpr-mono"
               :value="recallUi.settings.pull.contextLines"
-              @change="onPullNumber('contextLines', 0, 3)"
+              @change="onPullNumber($event, 'contextLines', 0, 3)"
             />
           </label>
 
@@ -525,9 +582,10 @@ function onPullNumber(
               type="number"
               min="1"
               max="50"
+              data-pull-field="maxTotalHits"
               class="ttpr-input ttpr-mono"
               :value="recallUi.settings.pull.maxTotalHits"
-              @change="onPullNumber('maxTotalHits', 1, 50)"
+              @change="onPullNumber($event, 'maxTotalHits', 1, 50)"
             />
           </label>
 
@@ -538,12 +596,15 @@ function onPullNumber(
               min="200"
               max="40000"
               step="200"
+              data-pull-field="maxTotalChars"
               class="ttpr-input ttpr-mono"
               :value="recallUi.settings.pull.maxTotalChars"
-              @change="onPullNumber('maxTotalChars', 200, 40000)"
+              @change="onPullNumber($event, 'maxTotalChars', 200, 40000)"
             />
           </label>
         </div>
+
+        <div class="ttpr-recall-field-hint">{{ t('recall.pullBudgetHint') }}</div>
 
         <label class="ttpr-recall-check">
           <input

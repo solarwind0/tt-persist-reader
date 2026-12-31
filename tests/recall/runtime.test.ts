@@ -210,7 +210,7 @@ describe('generation and deadline handling', () => {
     const start = performance.now();
     const pending = runtime.prewarm(frame);
     await vi.advanceTimersByTimeAsync(4000);
-    expect((await pending)?.pushText).toBe('alpha');
+    expect((await pending)?.pushText).toBe('[L1]\nalpha');
     expect(active?.aborted).toBe(true);
     expect(performance.now() - start).toBe(4000);
     expect(runtime.getTraces()[0]).toMatchObject({ status: 'timeout', reasons: ['timeout'] });
@@ -293,6 +293,64 @@ describe('generation and deadline handling', () => {
     expect((await runtime.testModel('embedding')).errorMessage).toBe('model-request-failed');
     expect(runtime.getSettings()).toEqual(settings);
     expect(runtime.getTraces()).toHaveLength(0);
+  });
+
+  it('sends queryInstruction only for query embeddings without invalidating cached document vectors', async () => {
+    const { runtime, host, rebuild, requests, settings } = fixture('alpha memory\nbeta memory');
+    const rerankQueries: string[] = [];
+    const baseRequestModel = host.requestModel;
+    host.requestModel = async (service, request, signal) => {
+      if (service === 'rerank') {
+        rerankQueries.push(String(request.body.query ?? ''));
+        const docs = request.body.documents as string[];
+        return { results: docs.map((doc, index) => ({ index, score: doc.includes('alpha') ? 0.95 : 0.1 })) };
+      }
+      return baseRequestModel(service, request, signal);
+    };
+    await rebuild();
+    expect(requests).toEqual([['alpha memory', 'beta memory']]);
+    requests.length = 0;
+
+    // Changing queryInstruction must NOT change the document bucket fingerprint or cause re-embedding
+    const instruction = 'Given a story query, retrieve past summaries';
+    runtime.updateSettings(mergeRecallSettings(settings, {
+      embedding: { queryInstruction: instruction },
+      rerank: { enabled: true, threshold: 0.5 },
+    }));
+    expect(await runtime.inspectIndex(base)).toMatchObject({
+      indexedUnique: 2, pendingUnique: 0, oldModelBuckets: 0, oldModelEntries: 0,
+    });
+
+    const result = await runtime.search({ ...pull, queries: ['alpha'] }, execution());
+    expect(requests).toEqual([[`Instruct: ${instruction}\nQuery: alpha`]]);
+    expect(rerankQueries).toEqual(['alpha']);
+    expect(result.trace.queries).toEqual(['alpha']);
+    expect(result.renderedText).toBe('[L1]\nalpha memory');
+  });
+
+  it('scales RRF pool with topK > 16 and renders chronological merged blocks with macro escaping', async () => {
+    const lines = Array.from({ length: 25 }, (_, i) => `clue item ${i + 1} {{setvar::k::${i + 1}}}`);
+    const { runtime } = fixture(lines.join('\n'), {
+      pull: { maxTotalHits: 25, maxTotalChars: 20000 },
+    });
+    const result = await runtime.search({
+      mode: 'pull',
+      queries: ['clue'],
+      topK: 20,
+      excludeRecentLines: 0,
+      contextLines: 0,
+      maxTotalHits: 20,
+      maxTotalChars: 20000,
+    }, execution());
+    expect(result.hits).toHaveLength(20);
+    expect(result.renderedText).not.toContain('{{');
+    expect(result.renderedText).not.toContain('}}');
+    expect(result.renderedText).toContain('｛｛setvar::k::1｝｝');
+    // Blocks are strictly sorted in ascending chronological line order
+    const headers = [...result.renderedText.matchAll(/^\[L(\d+)(?:-L(\d+))?\]$/gm)]
+      .map(match => Number(match[1]));
+    expect(headers.length).toBeGreaterThan(0);
+    expect(headers).toEqual([...headers].sort((a, b) => a - b));
   });
 });
 
