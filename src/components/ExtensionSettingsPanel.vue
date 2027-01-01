@@ -12,6 +12,7 @@ import { useI18n } from '../i18n';
 import type { MessageKey } from '../i18n/types';
 import { RECALL_UI_KEY } from '../recall/contracts';
 import type { ReaderController } from '../state/reader-controller';
+import ToggleSwitch from './recall/ToggleSwitch.vue';
 
 const props = defineProps<{
   controller: ReaderController;
@@ -93,7 +94,7 @@ function onFloorLimitChange(e: Event) {
 </script>
 
 <template>
-  <div class="ttpr-settings-card inline-drawer">
+  <div class="ttpr-settings-card inline-drawer" :data-ttpr-theme="settings.state.theme">
     <div
       class="inline-drawer-toggle inline-drawer-header ttpr-settings-header"
       role="button"
@@ -148,14 +149,14 @@ function onFloorLimitChange(e: Event) {
         </select>
       </div>
 
-      <label class="ttpr-setting-check">
-        <input
-          type="checkbox"
+      <div class="ttpr-setting-switch-row">
+        <ToggleSwitch
+          size="md"
           :checked="settings.state.showFloatingBubble"
+          :label="t('settings.showBubble')"
           @change="onToggleBubble"
         />
-        <span>{{ t('settings.showBubble') }}</span>
-      </label>
+      </div>
       <div class="ttpr-setting-hint">{{ t('settings.showBubbleHint') }}</div>
 
       <div class="ttpr-setting-row">
@@ -220,15 +221,15 @@ function onFloorLimitChange(e: Event) {
           </span>
         </div>
 
-        <label class="ttpr-setting-check">
-          <input
-            type="checkbox"
-            class="ttpr-recall-master-toggle"
+        <div class="ttpr-setting-switch-row is-hero">
+          <ToggleSwitch
+            size="lg"
             :checked="recallUi.settings.enabled"
+            input-class="ttpr-recall-master-toggle"
+            :label="t('recall.panelEnable')"
             @change="onToggleRecallEnabled"
           />
-          <span>{{ t('recall.panelEnable') }}</span>
-        </label>
+        </div>
 
         <div class="ttpr-setting-hint ttpr-recall-panel-coverage">
           {{ recallIndexSummary }}

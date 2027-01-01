@@ -11,6 +11,7 @@ import {
 import Icon from '../Icon.vue';
 import { RECALL_DRAFT_REGISTRY_KEY } from './draft-flush';
 import { formatRecallReason, KNOWN_RECALL_REASON_KEYS } from './reason-labels';
+import ToggleSwitch from './ToggleSwitch.vue';
 
 const props = defineProps<{
   service: ModelServiceKind;
@@ -507,28 +508,43 @@ function formatScores(scores: number[]): string {
 
 <template>
   <section class="ttpr-recall-card ttpr-recall-model-card" :data-service="service">
-    <div class="ttpr-recall-card-head">
+    <div class="ttpr-recall-card-head ttpr-recall-model-head">
       <div class="ttpr-recall-card-title-wrap">
         <Icon name="plug" :size="15" class="ttpr-recall-card-icon" />
         <h3 class="ttpr-recall-card-title">
           {{ isEmbedding ? t('recall.embeddingTitle') : t('recall.rerankTitle') }}
         </h3>
+        <span
+          v-if="!isEmbedding"
+          class="ttpr-pill ttpr-recall-cred-pill"
+          :class="credentialPillClass"
+        >
+          <Icon :name="credentialHasError ? 'alert' : 'key'" :size="11" />
+          <span>{{ credentialStatusText }}</span>
+        </span>
       </div>
 
-      <span class="ttpr-pill ttpr-recall-cred-pill" :class="credentialPillClass">
+      <span
+        v-if="isEmbedding"
+        class="ttpr-pill ttpr-recall-cred-pill"
+        :class="credentialPillClass"
+      >
         <Icon :name="credentialHasError ? 'alert' : 'key'" :size="11" />
         <span>{{ credentialStatusText }}</span>
       </span>
-    </div>
 
-    <label v-if="!isEmbedding" class="ttpr-recall-check ttpr-recall-rerank-toggle">
-      <input
-        type="checkbox"
+      <ToggleSwitch
+        v-else
+        size="md"
+        label-position="left"
+        class="ttpr-recall-rerank-toggle"
         :checked="draftRerankEnabled"
+        :label="t('recall.rerankEnableShort')"
+        :aria-label="t('recall.rerankEnable')"
+        input-class="ttpr-recall-rerank-toggle-input"
         @change="onRerankToggle"
       />
-      <span>{{ t('recall.rerankEnable') }}</span>
-    </label>
+    </div>
 
     <div class="ttpr-recall-form-grid">
       <label class="ttpr-recall-field is-full">
@@ -686,22 +702,34 @@ function formatScores(scores: number[]): string {
             <option :value="3">3</option>
           </select>
         </label>
+
+        <div class="ttpr-recall-field is-full">
+          <div class="ttpr-recall-helper-callout">
+            <Icon name="info" :size="13" />
+            <span>{{ t('recall.rerankHelperCallout') }}</span>
+          </div>
+        </div>
       </template>
     </div>
 
-    <label class="ttpr-recall-check">
-      <input
-        type="checkbox"
-        :checked="draftUseProxy"
-        @change="onProxyToggle"
-      />
-      <span>{{ t('recall.useProxy') }}</span>
-    </label>
+    <div class="ttpr-recall-model-footer">
+      <div class="ttpr-recall-switch-row">
+        <ToggleSwitch
+          size="md"
+          label-position="left"
+          class="ttpr-switch-row-full"
+          :checked="draftUseProxy"
+          :label="t('recall.useProxy')"
+          :input-class="`ttpr-recall-proxy-toggle-${service}`"
+          @change="onProxyToggle"
+        />
+      </div>
 
-    <!-- Isolated API Key Box -->
-    <div class="ttpr-recall-key-box">
-      <div class="ttpr-recall-field-label">{{ t('recall.apiKeyLabel') }}</div>
-      <div class="ttpr-recall-key-row">
+      <!-- Isolated API Key Vault (2-row layout prevents placeholder clipping) -->
+      <div class="ttpr-recall-key-box">
+        <div class="ttpr-recall-key-head">
+          <span class="ttpr-recall-field-label">{{ t('recall.apiKeyLabel') }}</span>
+        </div>
         <input
           ref="keyInputRef"
           type="password"
@@ -713,93 +741,95 @@ function formatScores(scores: number[]): string {
           @input="onKeyInput"
           @keydown.enter.prevent="onSaveKey"
         />
+        <div class="ttpr-recall-key-actions">
+          <button
+            type="button"
+            class="ttpr-btn ttpr-btn-ghost ttpr-recall-clear-key-btn"
+            :disabled="!credential.configured || isCredBusy"
+            @click="onClearKey"
+          >
+            {{ t('recall.apiKeyClear') }}
+          </button>
+          <button
+            type="button"
+            class="ttpr-btn ttpr-recall-btn-primary ttpr-recall-save-key-btn"
+            :disabled="!hasDraftKey || isCredBusy"
+            @click="onSaveKey"
+          >
+            {{ isCredBusy ? t('recall.apiKeySaving') : t('recall.apiKeySave') }}
+          </button>
+        </div>
+        <div
+          v-if="credential.error"
+          class="ttpr-recall-cred-error"
+          role="alert"
+        >
+          <Icon name="alert" :size="13" />
+          <span>{{ credential.error }}</span>
+        </div>
+        <div
+          v-if="keyNotice"
+          class="ttpr-recall-key-notice"
+          :class="{ 'is-error': keyNoticeIsError }"
+        >
+          {{ keyNotice }}
+        </div>
+      </div>
+
+      <div class="ttpr-recall-card-actions">
         <button
           type="button"
-          class="ttpr-btn ttpr-recall-save-key-btn"
-          :disabled="!hasDraftKey || isCredBusy"
-          @click="onSaveKey"
+          class="ttpr-btn ttpr-btn-block ttpr-recall-test-btn"
+          :disabled="testing"
+          @click="onTestConnection"
         >
-          {{ isCredBusy ? t('recall.apiKeySaving') : t('recall.apiKeySave') }}
-        </button>
-        <button
-          type="button"
-          class="ttpr-btn ttpr-btn-ghost ttpr-recall-clear-key-btn"
-          :disabled="!credential.configured || isCredBusy"
-          @click="onClearKey"
-        >
-          {{ t('recall.apiKeyClear') }}
+          <Icon name="plug" :size="13" />
+          <span>{{ testing ? t('recall.testing') : t('recall.testConnection') }}</span>
         </button>
       </div>
-      <div
-        v-if="credential.error"
-        class="ttpr-recall-cred-error"
-        role="alert"
-      >
-        <Icon name="alert" :size="13" />
-        <span>{{ credential.error }}</span>
-      </div>
-      <div
-        v-if="keyNotice"
-        class="ttpr-recall-key-notice"
-        :class="{ 'is-error': keyNoticeIsError }"
-      >
-        {{ keyNotice }}
-      </div>
-    </div>
 
-    <div class="ttpr-recall-card-actions">
-      <button
-        type="button"
-        class="ttpr-btn ttpr-recall-test-btn"
-        :disabled="testing"
-        @click="onTestConnection"
+      <div
+        v-if="testResult"
+        class="ttpr-recall-test-result"
+        :class="testResult.ok ? 'is-ok' : 'is-err'"
+        role="status"
       >
-        <Icon name="plug" :size="13" />
-        <span>{{ testing ? t('recall.testing') : t('recall.testConnection') }}</span>
-      </button>
-    </div>
-
-    <div
-      v-if="testResult"
-      class="ttpr-recall-test-result"
-      :class="testResult.ok ? 'is-ok' : 'is-err'"
-      role="status"
-    >
-      <div class="ttpr-recall-test-head">
-        <strong>
-          {{
-            testResult.ok
-              ? t('recall.testOk', { ms: Math.round(testResult.latencyMs) })
-              : t('recall.testFailed', { ms: Math.round(testResult.latencyMs) })
-          }}
-        </strong>
-        <span
-          v-if="!testResult.ok && testResult.errorCode"
-          class="ttpr-pill ttpr-mono ttpr-recall-test-error-code"
-        >
-          {{ t('recall.testErrorCode', { code: testResult.errorCode }) }}
-        </span>
-        <span v-if="testResult.ok && testResult.dimensions !== undefined" class="ttpr-mono">
-          {{ t('recall.testDimensions', { dim: testResult.dimensions }) }}
-        </span>
-        <span
-          v-if="testResult.testedWithInstruction"
-          class="ttpr-pill ttpr-pill-accent ttpr-recall-test-instruction-badge"
-        >
-          {{ t('recall.testWithInstruction') }}
-        </span>
-        <span
-          v-if="testResult.ok && testResult.sampleScores && testResult.sampleScores.length > 0"
-          class="ttpr-mono"
-        >
-          {{ t('recall.testScores', { scores: formatScores(testResult.sampleScores) }) }}
-        </span>
-      </div>
-      <div v-if="testResult.resolvedUrl" class="ttpr-recall-test-url ttpr-mono">
-        {{ t('recall.testResolvedUrl', { url: testResult.resolvedUrl }) }}
-      </div>
-      <div v-if="!testResult.ok && testErrorDetail" class="ttpr-recall-test-err">
-        {{ testErrorDetail }}
+        <div class="ttpr-recall-test-head">
+          <strong>
+            {{
+              testResult.ok
+                ? t('recall.testOk', { ms: Math.round(testResult.latencyMs) })
+                : t('recall.testFailed', { ms: Math.round(testResult.latencyMs) })
+            }}
+          </strong>
+          <span
+            v-if="!testResult.ok && testResult.errorCode"
+            class="ttpr-pill ttpr-mono ttpr-recall-test-error-code"
+          >
+            {{ t('recall.testErrorCode', { code: testResult.errorCode }) }}
+          </span>
+          <span v-if="testResult.ok && testResult.dimensions !== undefined" class="ttpr-mono">
+            {{ t('recall.testDimensions', { dim: testResult.dimensions }) }}
+          </span>
+          <span
+            v-if="testResult.testedWithInstruction"
+            class="ttpr-pill ttpr-pill-accent ttpr-recall-test-instruction-badge"
+          >
+            {{ t('recall.testWithInstruction') }}
+          </span>
+          <span
+            v-if="testResult.ok && testResult.sampleScores && testResult.sampleScores.length > 0"
+            class="ttpr-mono"
+          >
+            {{ t('recall.testScores', { scores: formatScores(testResult.sampleScores) }) }}
+          </span>
+        </div>
+        <div v-if="testResult.resolvedUrl" class="ttpr-recall-test-url ttpr-mono">
+          {{ t('recall.testResolvedUrl', { url: testResult.resolvedUrl }) }}
+        </div>
+        <div v-if="!testResult.ok && testErrorDetail" class="ttpr-recall-test-err">
+          {{ testErrorDetail }}
+        </div>
       </div>
     </div>
   </section>

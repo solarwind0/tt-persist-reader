@@ -14,6 +14,7 @@ import Icon from '../Icon.vue';
 import { RECALL_DRAFT_REGISTRY_KEY } from './draft-flush';
 import ModelConnectionForm from './ModelConnectionForm.vue';
 import RecallIndexPanel from './RecallIndexPanel.vue';
+import ToggleSwitch from './ToggleSwitch.vue';
 
 const props = defineProps<{
   recallUi: RecallUiPort;
@@ -415,28 +416,43 @@ function onPullNumber(
 <template>
   <div ref="settingsRootRef" class="ttpr-recall-settings-scroll">
     <div class="ttpr-recall-settings-inner">
-      <!-- Master Switch & Engine Status -->
+      <!-- Hero Master Switch & Engine Status -->
       <section class="ttpr-recall-card ttpr-recall-master-card">
         <div class="ttpr-recall-master-row">
-          <label class="ttpr-recall-check ttpr-recall-master-check">
-            <input
-              type="checkbox"
-              :checked="recallUi.settings.enabled"
-              @change="onToggleMaster"
-            />
-            <span class="ttpr-recall-master-title">{{ t('recall.masterEnable') }}</span>
-          </label>
+          <ToggleSwitch
+            size="lg"
+            :checked="recallUi.settings.enabled"
+            input-class="ttpr-recall-master-toggle-input"
+            class="ttpr-recall-master-switch"
+            @change="onToggleMaster"
+          >
+            <span class="ttpr-recall-master-copy">
+              <span class="ttpr-recall-master-title">{{ t('recall.masterEnable') }}</span>
+              <span class="ttpr-recall-card-desc">{{ t('recall.masterDesc') }}</span>
+            </span>
+          </ToggleSwitch>
 
           <div class="ttpr-recall-status-pills">
             <span
-              class="ttpr-pill"
+              class="ttpr-pill ttpr-recall-status-pill"
               :class="recallUi.settings.enabled ? 'ttpr-pill-target' : ''"
             >
-              {{ recallUi.settings.enabled ? t('recall.statusOn') : t('recall.statusOff') }}
+              <span
+                class="ttpr-status-dot"
+                :class="{ 'is-live': recallUi.settings.enabled }"
+                aria-hidden="true"
+              />
+              <span>{{ recallUi.settings.enabled ? t('recall.statusOn') : t('recall.statusOff') }}</span>
             </span>
             <span
               class="ttpr-pill"
-              :class="recallUi.toolRegistered.value ? 'ttpr-pill-accent' : ''"
+              :class="
+                recallUi.toolRegistered.value
+                  ? 'ttpr-recall-neutral-pill'
+                  : recallUi.settings.enabled
+                    ? 'ttpr-pill-base'
+                    : 'ttpr-recall-neutral-pill'
+              "
             >
               {{
                 t('recall.toolStatusBadge', {
@@ -446,13 +462,11 @@ function onPullNumber(
                 })
               }}
             </span>
-            <span class="ttpr-pill">
+            <span class="ttpr-pill ttpr-recall-neutral-pill">
               {{ t('recall.macroEngineBadge', { mode: macroEngineLabel }) }}
             </span>
           </div>
         </div>
-
-        <p class="ttpr-recall-card-desc">{{ t('recall.masterDesc') }}</p>
 
         <div
           v-if="recallUi.macroEngineMode.value === 'legacy'"
@@ -580,25 +594,26 @@ function onPullNumber(
       </section>
 
       <!-- Window Macro {{persist_summaries}} -->
-      <section class="ttpr-recall-card">
+      <section class="ttpr-recall-card ttpr-recall-strategy-card">
         <div class="ttpr-recall-card-head">
           <div class="ttpr-recall-card-title-wrap">
             <Icon name="layers" :size="15" class="ttpr-recall-card-icon" />
             <h3 class="ttpr-recall-card-title">{{ t('recall.windowSection') }}</h3>
+            <code class="ttpr-recall-code-pill ttpr-mono">&#123;&#123;persist_summaries&#125;&#125;</code>
           </div>
-          <label class="ttpr-recall-check">
-            <input
-              type="checkbox"
-              :checked="recallUi.settings.window.enabled"
-              @change="onToggleWindow"
-            />
-            <span>{{ t('recall.windowEnable') }}</span>
-          </label>
+          <ToggleSwitch
+            size="md"
+            label-position="left"
+            :checked="recallUi.settings.window.enabled"
+            :label="t('recall.windowEnable')"
+            input-class="ttpr-recall-window-toggle"
+            @change="onToggleWindow"
+          />
         </div>
 
         <p class="ttpr-recall-card-desc">{{ t('recall.windowDesc') }}</p>
 
-        <div class="ttpr-recall-num-grid">
+        <div class="ttpr-recall-strategy-grid is-window">
           <label class="ttpr-recall-field">
             <span class="ttpr-recall-field-label">{{ t('recall.windowFrom') }}</span>
             <input
@@ -630,26 +645,27 @@ function onPullNumber(
       </section>
 
       <!-- Push Recall {{persist_recall}} -->
-      <section class="ttpr-recall-card">
+      <section class="ttpr-recall-card ttpr-recall-strategy-card">
         <div class="ttpr-recall-card-head">
           <div class="ttpr-recall-card-title-wrap">
             <Icon name="sparkles" :size="15" class="ttpr-recall-card-icon" />
             <h3 class="ttpr-recall-card-title">{{ t('recall.pushSection') }}</h3>
+            <code class="ttpr-recall-code-pill ttpr-mono">&#123;&#123;persist_recall&#125;&#125;</code>
           </div>
-          <label class="ttpr-recall-check">
-            <input
-              type="checkbox"
-              :checked="recallUi.settings.push.enabled"
-              @change="onTogglePush"
-            />
-            <span>{{ t('recall.pushEnable') }}</span>
-          </label>
+          <ToggleSwitch
+            size="md"
+            label-position="left"
+            :checked="recallUi.settings.push.enabled"
+            :label="t('recall.pushEnable')"
+            input-class="ttpr-recall-push-toggle"
+            @change="onTogglePush"
+          />
         </div>
 
         <p class="ttpr-recall-card-desc">{{ t('recall.pushDesc') }}</p>
 
-        <div class="ttpr-recall-num-grid">
-          <label class="ttpr-recall-field is-span2">
+        <div class="ttpr-recall-strategy-grid is-push">
+          <label class="ttpr-recall-field">
             <span class="ttpr-recall-field-label">{{ t('recall.pushQueryMode') }}</span>
             <select
               class="ttpr-select"
@@ -821,20 +837,21 @@ function onPullNumber(
       </section>
 
       <!-- Pull Tool search_summaries -->
-      <section class="ttpr-recall-card">
+      <section class="ttpr-recall-card ttpr-recall-strategy-card">
         <div class="ttpr-recall-card-head">
           <div class="ttpr-recall-card-title-wrap">
             <Icon name="terminal" :size="15" class="ttpr-recall-card-icon" />
             <h3 class="ttpr-recall-card-title">{{ t('recall.pullSection') }}</h3>
+            <code class="ttpr-recall-code-pill ttpr-mono">search_summaries</code>
           </div>
-          <label class="ttpr-recall-check">
-            <input
-              type="checkbox"
-              :checked="recallUi.settings.pull.enabled"
-              @change="onTogglePull"
-            />
-            <span>{{ t('recall.pullEnable') }}</span>
-          </label>
+          <ToggleSwitch
+            size="md"
+            label-position="left"
+            :checked="recallUi.settings.pull.enabled"
+            :label="t('recall.pullEnable')"
+            input-class="ttpr-recall-pull-toggle"
+            @change="onTogglePull"
+          />
         </div>
 
         <div class="ttpr-inline-hint ttpr-recall-notice">
@@ -842,7 +859,7 @@ function onPullNumber(
           <span>{{ t('recall.pullProfileHint') }}</span>
         </div>
 
-        <div class="ttpr-recall-num-grid">
+        <div class="ttpr-recall-strategy-grid is-pull">
           <label class="ttpr-recall-field">
             <span class="ttpr-recall-field-label">{{ t('recall.pullTopK') }}</span>
             <input
@@ -959,14 +976,17 @@ function onPullNumber(
 
         <div class="ttpr-recall-field-hint">{{ t('recall.pullBudgetHint') }}</div>
 
-        <label class="ttpr-recall-check">
-          <input
-            type="checkbox"
+        <div class="ttpr-recall-switch-row">
+          <ToggleSwitch
+            size="md"
+            label-position="left"
+            class="ttpr-switch-row-full"
             :checked="recallUi.settings.pull.allowCustomFilePath"
+            :label="t('recall.pullAllowCustomPath')"
+            input-class="ttpr-recall-custom-path-toggle"
             @change="onPullAllowCustomPath"
           />
-          <span>{{ t('recall.pullAllowCustomPath') }}</span>
-        </label>
+        </div>
       </section>
     </div>
   </div>

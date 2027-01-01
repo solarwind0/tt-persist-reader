@@ -589,9 +589,12 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- Quiet Status Footer -->
-      <footer class="ttpr-footer">
-        <span class="ttpr-dim">{{ t('app.pruneHint') }}</span>
+      <!-- Quiet Status Footer (hidden on Recall Console unless a toast is active) -->
+      <footer
+        v-if="viewSurface === 'reader' || controller.toastMessage.value"
+        class="ttpr-footer"
+      >
+        <span v-if="viewSurface === 'reader'" class="ttpr-dim">{{ t('app.pruneHint') }}</span>
         <span v-if="controller.toastMessage.value" class="ttpr-toast">
           {{ controller.toastMessage.value }}
         </span>

@@ -5,6 +5,7 @@ import { RECALL_LIMITS, type RecallUiPort } from '../../recall/contracts';
 import Icon from '../Icon.vue';
 import RecallHitCard from './RecallHitCard.vue';
 import { formatRecallReason } from './reason-labels';
+import ToggleSwitch from './ToggleSwitch.vue';
 
 interface ExecutedSandboxSnapshot {
   traceId?: string;
@@ -259,6 +260,10 @@ function onThresholdChange(e: Event) {
   input.value = nextStr;
 }
 
+function onRerankToggle(e: Event) {
+  rerankEnabled.value = (e.target as HTMLInputElement).checked;
+}
+
 function normalizeAllInputs(): {
   safeTopK: number;
   safeExclude: number;
@@ -497,14 +502,17 @@ async function onCopyOutput() {
           </label>
         </div>
 
-        <label class="ttpr-recall-check">
-          <input
-            v-model="rerankEnabled"
-            type="checkbox"
-            class="ttpr-sandbox-rerank-toggle"
+        <div class="ttpr-recall-switch-row">
+          <ToggleSwitch
+            size="md"
+            label-position="left"
+            class="ttpr-switch-row-full"
+            :checked="rerankEnabled"
+            :label="t('recall.sandboxRerankToggle')"
+            input-class="ttpr-sandbox-rerank-toggle"
+            @change="onRerankToggle"
           />
-          <span>{{ t('recall.sandboxRerankToggle') }}</span>
-        </label>
+        </div>
 
         <div class="ttpr-recall-field-hint ttpr-sandbox-max-hits-hint">
           <Icon name="info" :size="12" />

@@ -265,6 +265,8 @@ export interface Messages {
   'recall.embeddingTitle': string;
   'recall.rerankTitle': string;
   'recall.rerankEnable': string;
+  'recall.rerankEnableShort': string;
+  'recall.rerankHelperCallout': string;
   'recall.endpointLabel': string;
   'recall.endpointHint': string;
   'recall.modelLabel': string;

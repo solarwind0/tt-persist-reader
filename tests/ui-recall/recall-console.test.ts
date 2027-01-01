@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   computed,
@@ -1930,5 +1932,175 @@ describe('v0.3.2 Addendum (N05, N21, N22, N25) regressions', () => {
     expect(detail.textContent).toContain(zhHansMessages['recall.reason.events-truncated']);
     expect(detail.textContent).toContain(zhHansMessages['recall.reason.late-prewarm']);
     expect(detail.textContent).toContain('custom-unmapped-reason');
+  });
+});
+
+describe('v0.3.3 UI polish: rounded pill switches, footer isolation & host-CSS shield', () => {
+  it('renders all Recall Console & ExtensionSettingsPanel toggles as accessible role="switch" pill switches and toggles cleanly', async () => {
+    const { port, spies } = makeMockRecallUi();
+    const { el } = mountWithRecall(RecallConsole, { recallUi: port }, port);
+
+    // Zero raw non-switch checkboxes in Recall Settings
+    const allCheckboxes = Array.from(el.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'));
+    expect(allCheckboxes.length).toBe(8);
+    for (const cb of allCheckboxes) {
+      expect(cb.getAttribute('role')).toBe('switch');
+      expect(cb.closest('.ttpr-switch')).toBeTruthy();
+    }
+
+    // Master switch uses prominent lg pill track
+    const masterInput = el.querySelector<HTMLInputElement>('.ttpr-recall-master-toggle-input')!;
+    expect(masterInput.getAttribute('role')).toBe('switch');
+    expect(masterInput.closest('.ttpr-switch')?.classList.contains('is-lg')).toBe(true);
+    expect(masterInput.getAttribute('aria-checked')).toBe('true');
+
+    // Toggle Master switch off
+    masterInput.checked = false;
+    masterInput.dispatchEvent(new Event('change'));
+    await nextTick();
+    expect(spies.updateSettings).toHaveBeenCalledWith({ enabled: false });
+    expect(masterInput.getAttribute('aria-checked')).toBe('false');
+
+    // Toggle Window, Push, Pull, Custom Path, Rerank, and Proxy pill switches
+    spies.updateSettings.mockClear();
+    const windowSwitch = el.querySelector<HTMLInputElement>('.ttpr-recall-window-toggle')!;
+    windowSwitch.checked = false;
+    windowSwitch.dispatchEvent(new Event('change'));
+    await nextTick();
+    expect(spies.updateSettings).toHaveBeenCalledWith({
+      window: expect.objectContaining({ enabled: false }),
+    });
+
+    spies.updateSettings.mockClear();
+    const pushSwitch = el.querySelector<HTMLInputElement>('.ttpr-recall-push-toggle')!;
+    pushSwitch.checked = false;
+    pushSwitch.dispatchEvent(new Event('change'));
+    await nextTick();
+    expect(spies.updateSettings).toHaveBeenCalledWith({
+      push: expect.objectContaining({ enabled: false }),
+    });
+
+    spies.updateSettings.mockClear();
+    const pullSwitch = el.querySelector<HTMLInputElement>('.ttpr-recall-pull-toggle')!;
+    pullSwitch.checked = false;
+    pullSwitch.dispatchEvent(new Event('change'));
+    await nextTick();
+    expect(spies.updateSettings).toHaveBeenCalledWith({
+      pull: expect.objectContaining({ enabled: false }),
+    });
+
+    spies.updateSettings.mockClear();
+    const customPathSwitch = el.querySelector<HTMLInputElement>('.ttpr-recall-custom-path-toggle')!;
+    customPathSwitch.checked = true;
+    customPathSwitch.dispatchEvent(new Event('change'));
+    await nextTick();
+    expect(spies.updateSettings).toHaveBeenCalledWith({
+      pull: expect.objectContaining({ allowCustomFilePath: true }),
+    });
+
+    spies.updateSettings.mockClear();
+    const rerankSwitch = el.querySelector<HTMLInputElement>('.ttpr-recall-rerank-toggle-input')!;
+    rerankSwitch.checked = false;
+    rerankSwitch.dispatchEvent(new Event('change'));
+    await nextTick();
+    expect(spies.updateSettings).toHaveBeenCalledWith({
+      rerank: expect.objectContaining({ enabled: false }),
+    });
+
+    spies.updateSettings.mockClear();
+    const embProxySwitch = el.querySelector<HTMLInputElement>('.ttpr-recall-proxy-toggle-embedding')!;
+    embProxySwitch.checked = false;
+    embProxySwitch.dispatchEvent(new Event('change'));
+    await nextTick();
+    expect(spies.updateSettings).toHaveBeenCalledWith({
+      embedding: expect.objectContaining({ useProxy: false }),
+    });
+
+    // Strategy cards render crisp monospace identifier pills
+    const codePills = Array.from(el.querySelectorAll('.ttpr-recall-code-pill')).map((n) =>
+      n.textContent?.trim(),
+    );
+    expect(codePills).toEqual(['{{persist_summaries}}', '{{persist_recall}}', 'search_summaries']);
+
+    // Sandbox tab rerank override is also a role="switch" pill switch
+    el.querySelector<HTMLButtonElement>('[data-recall-tab="sandbox"]')!.click();
+    await nextTick();
+    const sandboxCheckboxes = Array.from(
+      el.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'),
+    );
+    expect(sandboxCheckboxes.length).toBe(1);
+    expect(sandboxCheckboxes[0].classList.contains('ttpr-sandbox-rerank-toggle')).toBe(true);
+    expect(sandboxCheckboxes[0].getAttribute('role')).toBe('switch');
+    expect(sandboxCheckboxes[0].closest('.ttpr-switch')).toBeTruthy();
+
+    // ExtensionSettingsPanel master switch uses lg pill switch with role="switch"
+    const { controller } = makeReaderController({ isOpen: false });
+    const readerSettings = makeReaderSettings();
+    const { el: panelEl } = mountWithRecall(
+      ExtensionSettingsPanel,
+      { controller, settings: readerSettings },
+      port,
+    );
+    const panelMaster = panelEl.querySelector<HTMLInputElement>('.ttpr-recall-master-toggle')!;
+    expect(panelMaster.getAttribute('role')).toBe('switch');
+    expect(panelMaster.closest('.ttpr-switch')?.classList.contains('is-lg')).toBe(true);
+  });
+
+  it('hides Reader-only retention footer on Recall Console and removes stale Beta/v0.3 labels', async () => {
+    expect(zhHansMessages['recall.subtitle']).not.toContain('Beta');
+    expect(zhHansMessages['recall.subtitle']).not.toContain('v0.3');
+    expect(enMessages['recall.subtitle']).not.toContain('Beta');
+    expect(enMessages['recall.subtitle']).not.toContain('v0.3');
+    expect(zhHansMessages['recall.panelTitle']).not.toContain('Beta');
+    expect(enMessages['recall.panelTitle']).not.toContain('Beta');
+
+    const { controller } = makeReaderController({ isOpen: true, hasChat: true });
+    const readerSettings = makeReaderSettings();
+    const { port } = makeMockRecallUi();
+
+    const { el } = mountWithRecall(ReaderModal, { controller, settings: readerSettings }, port);
+
+    // Reader surface shows retention footnote
+    expect(el.querySelector('.ttpr-footer')?.textContent).toContain(enMessages['app.pruneHint']);
+
+    // Switching to Recall Console hides the Reader-only footer cleanly
+    el.querySelector<HTMLButtonElement>('.ttpr-seg-recall-btn')!.click();
+    await nextTick();
+    expect(el.querySelector('.ttpr-footer')).toBeNull();
+    expect(el.textContent).not.toContain(enMessages['app.pruneHint']);
+
+    // Switching back to Reader restores the footer
+    el.querySelectorAll<HTMLButtonElement>('.ttpr-seg-btn')[0].click();
+    await nextTick();
+    expect(el.querySelector('.ttpr-footer')?.textContent).toContain(enMessages['app.pruneHint']);
+  });
+
+  it('preserves all 5 themes, 6 font pairings, font/focus isolation, and adds ID-scoped Form Control & Switch shields in style.css', () => {
+    const cssPath = resolve(process.cwd(), 'src/style.css');
+    const css = readFileSync(cssPath, 'utf8');
+
+    // All 5 themes preserved with new input & switch surface tokens
+    for (const theme of ['claude-paper', 'claude-ink', 'parchment', 'notion', 'obsidian']) {
+      expect(css).toContain(`[data-ttpr-theme='${theme}']`);
+    }
+    expect(css).toContain('--ttpr-input-bg:');
+    expect(css).toContain('--ttpr-input-border:');
+    expect(css).toContain('--ttpr-input-focus-ring:');
+    expect(css).toContain('--ttpr-switch-off-bg:');
+    expect(css).toContain('--ttpr-switch-on-bg:');
+    expect(css).toContain('--ttpr-switch-thumb:');
+    expect(css).toContain('--ttpr-card-shadow:');
+
+    // Font isolation & focus grid preserved
+    expect(css).toContain("#tt-persist-reader-root .ttpr-theme-scope:not([data-ttpr-font='host'])");
+    expect(css).toContain('#tt-persist-reader-root .ttpr-workspace.is-focus');
+
+    // Form Control Surface Shield under both roots with !important
+    expect(css).toContain("#tt-persist-reader-root .ttpr-theme-scope input[type='text'].ttpr-input");
+    expect(css).toContain("#tt-persist-reader-settings-root input[type='text'].ttpr-input");
+    expect(css).toContain('#tt-persist-reader-root .ttpr-theme-scope select.ttpr-select option');
+    expect(css).toContain('background-color: var(--ttpr-input-bg) !important;');
+    expect(css).toContain('-webkit-text-fill-color: var(--ttpr-text) !important;');
+    expect(css).toContain('background-color: var(--ttpr-switch-on-bg) !important;');
   });
 });

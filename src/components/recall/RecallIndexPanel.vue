@@ -101,6 +101,13 @@ async function onClearScope(scope: 'old-models' | 'current-chat' | 'all') {
       <div class="ttpr-recall-card-title-wrap">
         <Icon name="database" :size="15" class="ttpr-recall-card-icon" />
         <h3 class="ttpr-recall-card-title">{{ t('recall.indexTitle') }}</h3>
+        <span
+          v-if="stats"
+          class="ttpr-pill ttpr-mono"
+          :class="coveragePercent === 100 ? 'ttpr-pill-target' : 'ttpr-pill-accent'"
+        >
+          {{ coveragePercent }}%
+        </span>
       </div>
 
       <button
@@ -127,8 +134,8 @@ async function onClearScope(scope: 'old-models' | 'current-chat' | 'all') {
         <div class="ttpr-recall-meta-item">
           <span class="ttpr-recall-meta-label">{{ t('recall.indexPath') }}</span>
           <span class="ttpr-recall-meta-val ttpr-mono">
-            {{ stats.resolvedPath ?? '—' }}
-            <span v-if="pathSourceLabel" class="ttpr-pill">{{ pathSourceLabel }}</span>
+            <span class="ttpr-recall-meta-path">{{ stats.resolvedPath ?? '—' }}</span>
+            <span v-if="pathSourceLabel" class="ttpr-pill ttpr-recall-source-pill">{{ pathSourceLabel }}</span>
           </span>
         </div>
 
