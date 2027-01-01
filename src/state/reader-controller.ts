@@ -163,6 +163,124 @@ function emptyDiff(status: DiffState['status']): DiffState {
   return { status, basePresence: 'unknown', targetPresence: 'unknown', baseFile: null, targetFile: null, result: null };
 }
 
+function collectParentDirPrefixes(filePath: string, target: Set<string>): void {
+  let idx = filePath.lastIndexOf('/');
+  while (idx > 'persist'.length) {
+    target.add(filePath.slice(0, idx));
+    idx = filePath.lastIndexOf('/', idx - 1);
+  }
+}
+
+function collectLiveSideEntries(entries: readonly PersistFileEntry[]): PersistFileEntry[] {
+  const live = entries.filter((entry) => !entry.deletedInTarget);
+  const sideDirPrefixes = new Set<string>();
+  for (const entry of live) {
+    collectParentDirPrefixes(entry.path, sideDirPrefixes);
+  }
+  return live.filter((entry) => !sideDirPrefixes.has(entry.path));
+}
+
+export function buildDiffFileTree(
+  baseFiles: readonly PersistFileEntry[],
+  targetFiles: readonly PersistFileEntry[],
+  diffStatusByPath?: ReadonlyMap<string, ComparisonKind>,
+  onlyChanged = false,
+): FileTreeNode[] {
+  const mergedMap = new Map<string, PersistFileEntry>();
+  const mergedEntries: PersistFileEntry[] = [];
+  for (const entry of collectLiveSideEntries(baseFiles)) {
+    if (!mergedMap.has(entry.path)) {
+      mergedMap.set(entry.path, entry);
+      mergedEntries.push(entry);
+    }
+  }
+  for (const entry of collectLiveSideEntries(targetFiles)) {
+    if (!mergedMap.has(entry.path)) {
+      mergedMap.set(entry.path, entry);
+      mergedEntries.push(entry);
+    }
+  }
+
+  const filtered = mergedEntries.filter((entry) => {
+    const effectiveKind = diffStatusByPath ? (diffStatusByPath.get(entry.path) ?? 'unknown') : entry.changeKind;
+    if (!onlyChanged) return true;
+    return effectiveKind !== 'unchanged';
+  });
+
+  // Key sibling maps by `${kind}:${segment}` so a path that switched between
+  // file and directory across versions renders both the directory container
+  // and the selectable file diff entry.
+  const rootChildren = new Map<string, FileTreeNode>();
+  const dirChildMaps = new WeakMap<FileTreeNode, Map<string, FileTreeNode>>();
+
+  function ensureDir(parentMap: Map<string, FileTreeNode>, fullPath: string, name: string): FileTreeNode {
+    const dirKey = `directory:${name}`;
+    let node = parentMap.get(dirKey);
+    if (!node) {
+      node = {
+        path: fullPath,
+        name,
+        kind: 'directory',
+        children: [],
+        changedDescendants: 0,
+      };
+      parentMap.set(dirKey, node);
+    }
+    return node;
+  }
+
+  for (const entry of filtered) {
+    const rel = entry.path.startsWith('persist/') ? entry.path.slice('persist/'.length) : entry.path;
+    const parts = rel.split('/');
+    let currentMap = rootChildren;
+    let accumPath = 'persist';
+
+    for (let i = 0; i < parts.length; i++) {
+      const seg = parts[i];
+      accumPath = `${accumPath}/${seg}`;
+      const isLast = i === parts.length - 1;
+      if (isLast) {
+        const diffKind = diffStatusByPath ? (diffStatusByPath.get(entry.path) ?? 'unknown') : entry.changeKind;
+        currentMap.set(`file:${seg}`, {
+          path: entry.path,
+          name: seg,
+          kind: 'file',
+          children: [],
+          entry,
+          diffKind,
+          changedDescendants: diffKind !== 'unchanged' ? 1 : 0,
+        });
+      } else {
+        const dirNode = ensureDir(currentMap, accumPath, seg);
+        let childMap = dirChildMaps.get(dirNode);
+        if (!childMap) {
+          childMap = new Map<string, FileTreeNode>();
+          dirChildMaps.set(dirNode, childMap);
+        }
+        currentMap = childMap;
+      }
+    }
+  }
+
+  function finalize(map: Map<string, FileTreeNode>): FileTreeNode[] {
+    const nodes = [...map.values()];
+    for (const node of nodes) {
+      if (node.kind === 'directory') {
+        const childMap = dirChildMaps.get(node);
+        node.children = childMap ? finalize(childMap) : [];
+        node.changedDescendants = node.children.reduce((acc, c) => acc + c.changedDescendants, 0);
+      }
+    }
+    nodes.sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === 'directory' ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+    return nodes;
+  }
+
+  return finalize(rootChildren);
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -227,6 +345,9 @@ export function createReaderController(
   let subscriptionRevision = 0;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let refreshDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let selectionGeneration = 0;
+  let manualProbeToken = 0;
+  let parentLookupToken = 0;
 
   const stateIndex = computed(() => buildStateIndex(floors.value));
 
@@ -252,21 +373,12 @@ export function createReaderController(
 
   const fileTree = computed<FileTreeNode[]>(() => {
     if (viewMode.value === 'diff' && compareBaseManifest.value && compareTargetManifest.value) {
-      const mergedMap = new Map<string, PersistFileEntry>();
-      const mergedEntries: PersistFileEntry[] = [];
-      for (const f of compareBaseManifest.value.files) {
-        if (!f.deletedInTarget && !mergedMap.has(f.path)) {
-          mergedMap.set(f.path, f);
-          mergedEntries.push(f);
-        }
-      }
-      for (const f of compareTargetManifest.value.files) {
-        if (!f.deletedInTarget && !mergedMap.has(f.path)) {
-          mergedMap.set(f.path, f);
-          mergedEntries.push(f);
-        }
-      }
-      return buildFileTree(mergedEntries, crossVersionDiffMap.value ?? undefined, onlyChangedFiles.value);
+      return buildDiffFileTree(
+        compareBaseManifest.value.files,
+        compareTargetManifest.value.files,
+        crossVersionDiffMap.value ?? undefined,
+        onlyChangedFiles.value,
+      );
     }
 
     const manifest = currentManifest.value;
@@ -317,6 +429,7 @@ export function createReaderController(
   }
 
   function clearSelection(): void {
+    selectionGeneration++;
     guard.begin('selection');
     manifestLoading.value = false;
     selectedVersionId.value = null;
@@ -569,8 +682,37 @@ export function createReaderController(
   }
 
   function beginSelection(): IsCurrent {
+    selectionGeneration++;
     manifestLoading.value = false;
+    if (activeFile.value.status === 'loading') {
+      activeFile.value = { path: activeFile.value.path, status: 'idle' };
+    }
+    if (diffState.value.status === 'loading') {
+      diffState.value = emptyDiff('idle');
+    }
     return guard.begin('selection');
+  }
+
+  function beginManualProbe(): IsCurrent {
+    const token = ++manualProbeToken;
+    const startChatEpoch = chatEpoch.value;
+    const startSelectionGen = selectionGeneration;
+    return () =>
+      guard.active &&
+      chatEpoch.value === startChatEpoch &&
+      selectionGeneration === startSelectionGen &&
+      manualProbeToken === token;
+  }
+
+  function beginParentLookup(): IsCurrent {
+    const token = ++parentLookupToken;
+    const startChatEpoch = chatEpoch.value;
+    const startSelectionGen = selectionGeneration;
+    return () =>
+      guard.active &&
+      chatEpoch.value === startChatEpoch &&
+      selectionGeneration === startSelectionGen &&
+      parentLookupToken === token;
   }
 
   async function selectVersion(versionId: string): Promise<void> {
@@ -655,7 +797,7 @@ export function createReaderController(
   async function compareWithParent(versionId = selectedVersionId.value): Promise<void> {
     const target = findVersionById(floors.value, versionId);
     if (!target || !guard.active) return;
-    const current = beginSelection();
+    const current = beginParentLookup();
     const result = await ensureParent(target, current);
     if (!current()) return;
     if (result.kind !== 'found') {
@@ -697,39 +839,44 @@ export function createReaderController(
     if (!path) return { kind: 'invalid' };
     const version = selectedVersion.value;
     if (!version || !guard.active) return { kind: 'cancelled' };
-    const current = beginSelection();
+    const probeCurrent = beginManualProbe();
+    const activeCache = cache;
+    let activeCurrent: IsCurrent = probeCurrent;
     try {
-      let manifest = currentManifest.value ?? await getManifest(version, current);
-      if (!current()) return { kind: 'cancelled' };
+      let manifest = currentManifest.value ?? await getManifest(version, probeCurrent);
+      if (!probeCurrent() || cache !== activeCache) return { kind: 'cancelled' };
       if (manifest.files.some(entry => !entry.deletedInTarget && entry.path.startsWith(path + '/'))) {
         return { kind: 'directory' };
       }
-      const file = await readFile(version, manifest, path, current, true);
-      if (!current()) return { kind: 'cancelled' };
+      const file = await readFile(version, manifest, path, probeCurrent, true);
+      if (!probeCurrent() || cache !== activeCache) return { kind: 'cancelled' };
       if (file === 'unavailable') return { kind: 'unavailable' };
       if (!file) return { kind: 'missing' };
       const entry = manifest.byPath.get(path);
       if (!entry || entry.source === 'events') {
         const key = versionContentKey(version);
-        const paths = cache.manualPaths.get(key) ?? new Set<string>();
+        const paths = activeCache.manualPaths.get(key) ?? new Set<string>();
         paths.add(path);
-        cache.manualPaths.set(key, paths);
-        cache.manifests.delete(version.id);
-        manifest = await getManifest(version, current);
-        if (!current()) return { kind: 'cancelled' };
+        activeCache.manualPaths.set(key, paths);
+        activeCache.manifests.delete(version.id);
+        manifest = await getManifest(version, probeCurrent);
+        if (!probeCurrent() || cache !== activeCache) return { kind: 'cancelled' };
       }
+      // Only supersede the active selection once the target file is confirmed.
+      const commitCurrent = beginSelection();
+      activeCurrent = commitCurrent;
       currentManifest.value = manifest;
       selectedFilePath.value = path;
       mobileTab.value = 'content';
       if (viewMode.value === 'diff') {
-        await refreshCompareManifests(current, true);
-        if (!current()) return { kind: 'cancelled' };
+        await refreshCompareManifests(commitCurrent, true);
+        if (!commitCurrent()) return { kind: 'cancelled' };
       } else {
         displayFile(path, file);
       }
       return fragment === undefined ? { kind: 'opened', path } : { kind: 'opened', path, fragment };
     } catch (err) {
-      if (!current()) return { kind: 'cancelled' };
+      if (!activeCurrent() || cache !== activeCache) return { kind: 'cancelled' };
       return isDirectoryError(err) ? { kind: 'directory' } : { kind: 'error', message: errorMessage(err) };
     }
   }
@@ -1033,7 +1180,7 @@ export function createReaderController(
     if (!target || !guard.active) return { kind: 'unavailable' };
     const resolution = resolveParent(target);
     if (resolution.kind !== 'not_loaded') return resolution;
-    return ensureParent(target, beginSelection());
+    return ensureParent(target, beginParentLookup());
   }
 
   async function switchToLatestVersion(): Promise<void> {

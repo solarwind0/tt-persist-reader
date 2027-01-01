@@ -5,13 +5,29 @@ import type { RecallCredentialsStore } from './recall-credentials';
 const MAX_ERROR_MESSAGE_LENGTH = 240;
 const MAX_ERROR_BODY_CHARS = 512;
 
+export type RecallTransportErrorCode =
+  | `http-${number}`
+  | 'network-error'
+  | 'timeout'
+  | 'aborted'
+  | 'proxy-blocked'
+  | 'invalid-endpoint'
+  | 'missing-credential'
+  | 'invalid-response';
+
 export class RecallTransportError extends Error {
   readonly status?: number;
+  readonly code: RecallTransportErrorCode | string;
 
-  constructor(message: string, status?: number) {
+  constructor(message: string, status?: number, code?: RecallTransportErrorCode | string) {
     super(message);
     this.name = 'RecallTransportError';
     this.status = status;
+    this.code =
+      code ??
+      (typeof status === 'number' && Number.isInteger(status) && status > 0
+        ? `http-${status}`
+        : 'network-error');
   }
 }
 
@@ -44,9 +60,26 @@ export function sanitizeSecretText(
   return out;
 }
 
-function createAbortError(message = 'Request aborted'): Error {
-  const err = new Error(message);
+function isTimeoutIndicator(value: unknown): boolean {
+  if (!value) return false;
+  if (typeof value === 'string') {
+    return /timed?\s*out|timeout/i.test(value);
+  }
+  if (typeof value === 'object') {
+    const obj = value as { name?: unknown; code?: unknown; message?: unknown };
+    if (obj.name === 'TimeoutError' || obj.code === 'timeout') return true;
+    if (typeof obj.message === 'string' && /timed?\s*out|timeout/i.test(obj.message)) return true;
+  }
+  return false;
+}
+
+function createAbortError(
+  message = 'Request aborted',
+  code: 'aborted' | 'timeout' = 'aborted',
+): Error & { code: 'aborted' | 'timeout' } {
+  const err = new Error(message) as Error & { code: 'aborted' | 'timeout' };
   err.name = 'AbortError';
+  err.code = code;
   return err;
 }
 
@@ -56,24 +89,28 @@ function isAbortLikeError(err: unknown, signal?: AbortSignal): boolean {
   return (err as { name?: unknown }).name === 'AbortError';
 }
 
-function extractHttpErrorDetail(bodyText: string): string {
-  const trimmed = bodyText.trim();
-  if (!trimmed) return '';
-  try {
-    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-    if (parsed && typeof parsed === 'object') {
-      const errObj = parsed.error;
-      if (errObj && typeof errObj === 'object' && typeof (errObj as Record<string, unknown>).message === 'string') {
-        return (errObj as Record<string, unknown>).message as string;
-      }
-      if (typeof errObj === 'string') return errObj;
-      if (typeof parsed.message === 'string') return parsed.message;
-      if (typeof parsed.detail === 'string') return parsed.detail;
-    }
-  } catch {
-    // Plain text error body
-  }
-  return trimmed.slice(0, MAX_ERROR_BODY_CHARS);
+function isLoopbackHost(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase();
+  return (
+    normalized === 'localhost' ||
+    normalized === '127.0.0.1' ||
+    normalized === '[::1]' ||
+    normalized === '::1'
+  );
+}
+
+function isProxyBlockedResponse(
+  response: Response,
+  bodySample: string,
+  useProxy: boolean,
+): boolean {
+  if (!useProxy || response.status !== 403) return false;
+  const proxyHeader = response.headers?.get?.('x-proxy-error') ?? '';
+  if (proxyHeader) return true;
+  const combined = `${response.statusText || ''} ${bodySample}`;
+  return /proxy|not\s+allowed|forbidden\s+host|allowlist|whitelist|blocked\s+(?:host|url|target|by\s+proxy)|ssrf|private\s+(?:ip|network|address)|loopback/i.test(
+    combined,
+  );
 }
 
 export function buildModelFetchUrl(resolvedUrl: string, useProxy: boolean): string {
@@ -83,21 +120,25 @@ export function buildModelFetchUrl(resolvedUrl: string, useProxy: boolean): stri
   return resolvedUrl;
 }
 
-function validateHttpUrl(urlStr: string): string {
+function validateHttpUrl(urlStr: string): URL {
   const trimmed = urlStr.trim();
   if (!trimmed) {
-    throw new RecallTransportError('Model endpoint is not configured');
+    throw new RecallTransportError('Model endpoint is not configured', undefined, 'invalid-endpoint');
   }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new RecallTransportError('Model endpoint URL is invalid');
+    throw new RecallTransportError('Model endpoint URL is invalid', undefined, 'invalid-endpoint');
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new RecallTransportError('Model endpoint must use http or https');
+    throw new RecallTransportError(
+      'Model endpoint must use http or https',
+      undefined,
+      'invalid-endpoint',
+    );
   }
-  return parsed.toString();
+  return parsed;
 }
 
 export interface RecallTransportOptions {
@@ -114,17 +155,30 @@ export function createRecallTransport(options: RecallTransportOptions) {
     signal: AbortSignal,
   ): Promise<unknown> {
     if (signal.aborted) {
-      throw createAbortError();
+      const timedOut = isTimeoutIndicator(signal.reason);
+      throw createAbortError(
+        timedOut ? 'Request timed out' : 'Request aborted',
+        timedOut ? 'timeout' : 'aborted',
+      );
     }
 
     const normalizedEndpoint = normalizeModelEndpoint(request.endpoint, service);
-    const resolvedUrl = validateHttpUrl(normalizedEndpoint);
+    const parsedUrl = validateHttpUrl(normalizedEndpoint);
+    const resolvedUrl = parsedUrl.toString();
     const fetchUrl = buildModelFetchUrl(resolvedUrl, request.useProxy);
 
     const ephemeralKey = typeof request.ephemeralApiKey === 'string' ? request.ephemeralApiKey.trim() : '';
     const storedKey = ephemeralKey ? null : await credentials.getApiKey(service);
     const apiKey = ephemeralKey || storedKey || '';
     const secrets = [apiKey, ephemeralKey, storedKey];
+
+    if (!apiKey && !isLoopbackHost(parsedUrl.hostname)) {
+      throw new RecallTransportError(
+        'Model API key is not configured',
+        undefined,
+        'missing-credential',
+      );
+    }
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -135,7 +189,7 @@ export function createRecallTransport(options: RecallTransportOptions) {
 
     const fetchFn = options.fetchImpl ?? globalThis.fetch;
     if (typeof fetchFn !== 'function') {
-      throw new RecallTransportError('Fetch API is unavailable');
+      throw new RecallTransportError('Fetch API is unavailable', undefined, 'network-error');
     }
 
     let response: Response;
@@ -149,33 +203,62 @@ export function createRecallTransport(options: RecallTransportOptions) {
       });
     } catch (err) {
       if (isAbortLikeError(err, signal)) {
-        throw createAbortError();
+        const timedOut = isTimeoutIndicator(signal.reason) || isTimeoutIndicator(err);
+        throw createAbortError(
+          timedOut ? 'Request timed out' : 'Request aborted',
+          timedOut ? 'timeout' : 'aborted',
+        );
+      }
+      if (isTimeoutIndicator(err)) {
+        throw new RecallTransportError('Request timed out', undefined, 'timeout');
       }
       const rawMsg = err instanceof Error ? err.message : String(err ?? 'Network error');
       const safeMsg = sanitizeSecretText(rawMsg, secrets) || 'Network request failed';
-      throw new RecallTransportError(safeMsg);
+      throw new RecallTransportError(safeMsg, undefined, 'network-error');
     }
 
     if (!response.ok) {
-      let bodyText = '';
-      try {
-        bodyText = (await response.text()).slice(0, MAX_ERROR_BODY_CHARS);
-      } catch {
-        bodyText = '';
+      let bodySample = '';
+      if (request.useProxy && response.status === 403) {
+        try {
+          bodySample = (await response.text()).slice(0, MAX_ERROR_BODY_CHARS);
+        } catch {
+          bodySample = '';
+        }
       }
-      const detail = sanitizeSecretText(extractHttpErrorDetail(bodyText), secrets);
+
+      if (isProxyBlockedResponse(response, bodySample, request.useProxy)) {
+        throw new RecallTransportError(
+          'HTTP 403: Proxy blocked request',
+          response.status,
+          'proxy-blocked',
+        );
+      }
+
       const statusText = sanitizeSecretText(response.statusText || '', secrets);
-      const summary = detail || statusText || 'Request failed';
-      throw new RecallTransportError(`HTTP ${response.status}: ${summary}`, response.status);
+      const summary = statusText || 'Request failed';
+      throw new RecallTransportError(
+        `HTTP ${response.status}: ${summary}`,
+        response.status,
+        `http-${response.status}`,
+      );
     }
 
     try {
       return await response.json();
     } catch (err) {
       if (isAbortLikeError(err, signal)) {
-        throw createAbortError();
+        const timedOut = isTimeoutIndicator(signal.reason) || isTimeoutIndicator(err);
+        throw createAbortError(
+          timedOut ? 'Request timed out' : 'Request aborted',
+          timedOut ? 'timeout' : 'aborted',
+        );
       }
-      throw new RecallTransportError('Invalid JSON response from model endpoint', response.status);
+      throw new RecallTransportError(
+        'Invalid JSON response from model endpoint',
+        response.status,
+        'invalid-response',
+      );
     }
   }
 

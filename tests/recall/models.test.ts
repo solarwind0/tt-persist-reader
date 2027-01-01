@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   computeModelFingerprint, DEFAULT_RECALL_SETTINGS, formatQueryForEmbedding, normalizeModelEndpoint,
+  getEffectiveEmbeddingBatchSize, matchKnownEmbeddingModel,
 } from '../../src/recall';
+import { reasonOf } from '../../src/recall/deadline';
 import { embedTexts, type ModelCall } from '../../src/recall/embedding';
 import { rerankDocuments } from '../../src/recall/reranker';
 
@@ -14,6 +16,22 @@ function call(requestModel: ModelCall['requestModel']): ModelCall {
 afterEach(() => vi.useRealTimers());
 
 describe('model configuration', () => {
+  it('reserves space for the complete query wrapper in Unicode code points', () => {
+    const body = '🌲'.repeat(2600);
+    const prefix = 'Instruct: ' + '🌳'.repeat(500) + '\nQuery: ';
+    expect(formatQueryForEmbedding(body, '🌳'.repeat(510)))
+      .toBe(prefix + '🌲'.repeat(2400 - Array.from(prefix).length));
+    expect(formatQueryForEmbedding(body)).toBe('🌲'.repeat(2400));
+  });
+  it('accepts only sanitized transport codes from external errors', () => {
+    for (const code of ['http-401', 'http-404', 'http-429', 'http-500', 'http-502', 'http-503', 'http-418',
+      'network-error', 'timeout', 'aborted', 'proxy-blocked', 'invalid-endpoint', 'missing-credential']) {
+      expect(reasonOf({ code }, 'fallback')).toBe(code);
+    }
+    for (const code of ['http-429 body', 'http-1234', 'private', 401, {}]) {
+      expect(reasonOf({ code }, 'fallback')).toBe('fallback');
+    }
+  });
   it('normalizes full paths idempotently and preserves provider prefixes', () => {
     for (const base of ['https://api.siliconflow.cn', 'https://dashscope.aliyuncs.com/compatible-mode']) {
       for (const suffix of ['', '/', '/v1', '/v1/', '/v1/embeddings', '/v1/rerank/', '/v1/v1/embeddings/embeddings']) {
@@ -46,6 +64,22 @@ describe('model configuration', () => {
 });
 
 describe('embedding transport', () => {
+  it.each([
+    ['provider/QWEN3.7-TEXT-EMBEDDING-FLASH', 20], ['text-embedding-v4', 10], ['text-embedding-v3', 10],
+    ['custom', 32],
+  ] as const)('uses safe provider batch sizes for %s', async (model, size) => {
+    const config = { ...embedding, model, batchSize: 32 };
+    expect(matchKnownEmbeddingModel(model)?.maxBatchSize).toBe(model === 'custom' ? undefined : size);
+    expect(getEffectiveEmbeddingBatchSize(config)).toBe(size);
+    expect(getEffectiveEmbeddingBatchSize({ ...config, batchSize: 3 })).toBe(3);
+    const sizes: number[] = [];
+    await embedTexts(Array(size * 2 + 1).fill('sample'), config, call(async (_, request) => {
+      const input = request.body.input as string[];
+      sizes.push(input.length);
+      return { data: input.map((_, index) => ({ index, embedding: [1, 0] })) };
+    }));
+    expect(sizes).toEqual([size, size, 1]);
+  });
   it('sends ten batches with at most two active, restores index order and L2-normalizes', async () => {
     let active = 0, peak = 0;
     const sizes: number[] = [];

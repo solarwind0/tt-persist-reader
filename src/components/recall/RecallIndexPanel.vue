@@ -1,15 +1,18 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, inject, ref } from 'vue';
 import { useI18n } from '../../i18n';
 import type { MessageKey } from '../../i18n/types';
 import type { RecallUiPort } from '../../recall/contracts';
 import Icon from '../Icon.vue';
+import { RECALL_DRAFT_REGISTRY_KEY } from './draft-flush';
 
 const props = defineProps<{
   recallUi: RecallUiPort;
 }>();
 
 const { t } = useI18n();
+const draftRegistry = inject(RECALL_DRAFT_REGISTRY_KEY, null);
+
 const confirmingClearAll = ref(false);
 const clearing = ref(false);
 
@@ -63,6 +66,19 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${Math.round(bytes)} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+async function onStartRebuild(force = false) {
+  if (isRebuilding.value || clearing.value) return;
+  const pendingFlush = draftRegistry?.flushAll();
+  if (pendingFlush) {
+    await pendingFlush;
+  }
+  if (force) {
+    await props.recallUi.startRebuild({ force: true });
+  } else {
+    await props.recallUi.startRebuild();
+  }
 }
 
 async function onClearScope(scope: 'old-models' | 'current-chat' | 'all') {
@@ -237,10 +253,20 @@ async function onClearScope(scope: 'old-models' | 'current-chat' | 'all') {
         type="button"
         class="ttpr-btn ttpr-recall-btn-primary ttpr-recall-rebuild-btn"
         :disabled="isRebuilding || clearing"
-        @click="recallUi.startRebuild()"
+        @click="onStartRebuild(false)"
       >
         <Icon name="play" :size="12" />
         <span>{{ t('recall.indexRebuild') }}</span>
+      </button>
+
+      <button
+        type="button"
+        class="ttpr-btn ttpr-recall-btn-warn ttpr-recall-force-rebuild-btn"
+        :disabled="isRebuilding || clearing"
+        @click="onStartRebuild(true)"
+      >
+        <Icon name="refresh" :size="12" />
+        <span>{{ t('recall.indexForceRebuild') }}</span>
       </button>
 
       <button
@@ -283,6 +309,10 @@ async function onClearScope(scope: 'old-models' | 'current-chat' | 'all') {
         <Icon name="trash" :size="12" />
         <span>{{ t('recall.indexClearAll') }}</span>
       </button>
+    </div>
+
+    <div class="ttpr-recall-field-hint ttpr-recall-force-rebuild-hint">
+      {{ t('recall.indexForceRebuildHint') }}
     </div>
 
     <!-- Inline Confirm Bar for Clear All -->

@@ -1,11 +1,32 @@
-import type { RecallHit, RecallRequest, SummaryDocument } from './contracts';
+import type { RecallHit, RecallRequest, SummaryDocument, SummaryEntry } from './contracts';
 import type { FusedEntry } from './rrf';
 
 type SelectionOptions = Pick<RecallRequest, 'topK' | 'excludeRecentLines' | 'contextLines' | 'maxTotalHits' | 'maxTotalChars'>;
 
+function cropMatch({ lineText, charStart, charEnd }: SummaryEntry, limit: number) {
+  if (limit <= 0) return '';
+  if (limit <= 2) return '…';
+  const center = charStart !== undefined && charEnd !== undefined ? (charStart + charEnd) / 2 : 0;
+  const width = limit - 2;
+  let start = Math.floor(center - width / 2);
+  let end = start + width;
+  if (start <= 0) {
+    start = 0;
+    end = limit - 1;
+  } else if (end >= lineText.length) {
+    end = lineText.length;
+    start = end - limit + 1;
+  }
+  // The rendered budget and span offsets use UTF-16 units. Keep surrogate pairs intact.
+  if (/[\uDC00-\uDFFF]/.test(lineText.charAt(start))) start++;
+  if (/[\uDC00-\uDFFF]/.test(lineText.charAt(end))) end--;
+  return (start ? '…' : '') + lineText.slice(start, end) + (end < lineText.length ? '…' : '');
+}
+
 export function selectWithRoundRobin(
   rankings: readonly (readonly FusedEntry[])[], lines: SummaryDocument['logicalLines'],
   options: SelectionOptions, threshold: number | null = null,
+  originalIndices?: readonly (readonly number[])[],
 ): RecallHit[] {
   const upper = lines.length - options.excludeRecentLines;
   const byLine = new Map<number, RecallHit>();
@@ -14,11 +35,11 @@ export function selectWithRoundRobin(
       (threshold === null || score.rerank === undefined || score.rerank >= threshold));
     sorted.sort((a, b) => (b.score.rerank ?? -Infinity) - (a.score.rerank ?? -Infinity)
       || b.score.rrf - a.score.rrf);
-    const unique = new Set<number>();
+    const unique = new Map<number, SummaryEntry>();
     for (const { entry, score } of sorted) {
       const { lineNo, ordinal, lineText } = entry;
       if (unique.has(ordinal)) continue;
-      unique.add(ordinal);
+      unique.set(ordinal, entry);
       const hit: RecallHit = byLine.get(ordinal) ?? {
         lineNo, ordinal, text: lineText, matchedQueries: [], scores: [], contextBefore: [], contextAfter: [],
       };
@@ -26,37 +47,40 @@ export function selectWithRoundRobin(
       hit.scores.push({ ...score, queryIndex, finalRank: unique.size });
       byLine.set(ordinal, hit);
     }
-    return [...unique];
+    return [...unique.values()];
   });
 
   const chosen = new Set<number>();
   const hits: RecallHit[] = [];
-  let budget = options.maxTotalChars;
+  function expandEvidence(hit: RecallHit) {
+    if (!originalIndices) return;
+    hit.scores = hit.scores.flatMap(score => originalIndices[score.queryIndex].map(queryIndex => ({ ...score, queryIndex })))
+      .sort((a, b) => a.queryIndex - b.queryIndex);
+    hit.matchedQueries = hit.scores.map(score => score.queryIndex);
+  }
+  const budget = Math.trunc(options.maxTotalChars);
+  const fits = () => renderChronologicalBlocks(hits, lines).length <= budget;
   for (let round = 0; round < options.topK; round++) {
     let progressed = false;
     for (const queue of queues) {
-      if (hits.length >= options.maxTotalHits || budget <= (hits.length ? 1 : 0)) break;
+      if (hits.length >= options.maxTotalHits) break;
       while (queue.length) {
-        const ordinal = queue.shift()!;
+        const entry = queue.shift()!;
+        const { ordinal } = entry;
         if (chosen.has(ordinal)) continue;
         const hit = byLine.get(ordinal)!;
-        const chars = Array.from(hit.text);
-        if (hits.length === 0) {
-          if (chars.length > budget) {
-            hit.text = chars.slice(0, budget).join('');
-            budget = 0;
-          } else {
-            budget -= chars.length;
-          }
-          hits.push(hit);
-          chosen.add(ordinal);
-          progressed = true;
-          break;
-        }
-        const needed = chars.length + 1; // newline between rendered lines
-        if (needed > budget) continue;
-        budget -= needed;
         hits.push(hit);
+        if (!fits()) {
+          if (hits.length === 1) {
+            const overhead = renderChronologicalBlocks([{ ...hit, text: '' }], lines).length;
+            hit.text = cropMatch(entry, budget - overhead);
+            expandEvidence(hit);
+            return hit.text && fits() ? hits : [];
+          }
+          hits.pop();
+          continue;
+        }
+        expandEvidence(hit);
         chosen.add(ordinal);
         progressed = true;
         break;
@@ -68,7 +92,7 @@ export function selectWithRoundRobin(
   // Spend the remaining budget on nearest whole-line neighbours only after reserving the hits.
   const canExpandBefore = hits.map(() => true);
   const canExpandAfter = hits.map(() => true);
-  for (let distance = 1; distance <= options.contextLines && budget > 1; distance++) {
+  for (let distance = 1; distance <= options.contextLines; distance++) {
     for (let hitIndex = 0; hitIndex < hits.length; hitIndex++) {
       const hit = hits[hitIndex];
       const candidates: Array<{ ordinal: number; before: boolean }> = [];
@@ -79,7 +103,7 @@ export function selectWithRoundRobin(
           if (before) canExpandBefore[hitIndex] = false;
           else canExpandAfter[hitIndex] = false;
         };
-        if (ordinal < 1 || ordinal > upper || chosen.has(ordinal) || budget <= 1) {
+        if (ordinal < 1 || ordinal > upper || chosen.has(ordinal)) {
           stop();
           continue;
         }
@@ -88,14 +112,14 @@ export function selectWithRoundRobin(
           stop();
           continue;
         }
-        const needed = Array.from(line.text).length + 1;
-        if (needed > budget) {
+        if (before) hit.contextBefore.unshift(line.text);
+        else hit.contextAfter.push(line.text);
+        if (!fits()) {
+          if (before) hit.contextBefore.shift();
+          else hit.contextAfter.pop();
           stop();
           continue;
         }
-        if (before) hit.contextBefore.unshift(line.text);
-        else hit.contextAfter.push(line.text);
-        budget -= needed;
         chosen.add(ordinal);
       }
     }
@@ -109,10 +133,6 @@ export function renderChronologicalBlocks(
 ): string {
   if (!hits.length) return '';
   const byOrdinal = new Map<number, { ordinal: number; lineNo: number; text: string; isHit: boolean }>();
-  const lineMap = new Map<number, SummaryDocument['logicalLines'][number]>();
-  for (const line of lines) {
-    lineMap.set(line.ordinal, line);
-  }
 
   for (const hit of hits) {
     byOrdinal.set(hit.ordinal, {
@@ -126,7 +146,7 @@ export function renderChronologicalBlocks(
     for (let i = 0; i < beforeCount; i++) {
       const ord = hit.ordinal - (beforeCount - i);
       if (ord < 1 || byOrdinal.has(ord)) continue;
-      const line = lineMap.get(ord);
+      const line = lines[ord - 1];
       byOrdinal.set(ord, {
         ordinal: ord,
         lineNo: line?.lineNo ?? ord,
@@ -138,7 +158,7 @@ export function renderChronologicalBlocks(
     for (let i = 0; i < hit.contextAfter.length; i++) {
       const ord = hit.ordinal + 1 + i;
       if (byOrdinal.has(ord)) continue;
-      const line = lineMap.get(ord);
+      const line = lines[ord - 1];
       byOrdinal.set(ord, {
         ordinal: ord,
         lineNo: line?.lineNo ?? ord,

@@ -95,7 +95,7 @@ async function submitManualPath() {
         <div v-if="controller.fileTree.value.length > 0" class="ttpr-tree-root">
           <FileTreeNode
             v-for="node in controller.fileTree.value"
-            :key="node.path"
+            :key="`${node.kind}:${node.path}`"
             :node="node"
             :depth="0"
             :selected-path="controller.selectedFilePath.value"

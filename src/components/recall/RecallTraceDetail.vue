@@ -5,6 +5,7 @@ import type { MessageKey } from '../../i18n/types';
 import type { RecallTrace } from '../../recall/contracts';
 import Icon from '../Icon.vue';
 import RecallHitCard from './RecallHitCard.vue';
+import { formatRecallReason } from './reason-labels';
 
 const props = defineProps<{
   trace: RecallTrace | null;
@@ -177,7 +178,7 @@ function formatDateTime(ts: number): string {
         <ul class="ttpr-recall-reason-list">
           <li v-for="(reason, idx) in trace.reasons" :key="idx" class="ttpr-recall-reason-item">
             <Icon name="alert" :size="13" />
-            <span>{{ reason }}</span>
+            <span>{{ formatRecallReason(reason, t) }}</span>
           </li>
         </ul>
       </div>
@@ -190,7 +191,7 @@ function formatDateTime(ts: number): string {
         <div class="ttpr-recall-hit-list">
           <RecallHitCard
             v-for="hit in trace.hits"
-            :key="`${hit.lineNo}-${hit.ordinal}`"
+            :key="`${trace.id}-${hit.lineNo}-${hit.ordinal}`"
             :hit="hit"
           />
         </div>

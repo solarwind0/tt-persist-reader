@@ -227,12 +227,13 @@ interface HostBoundary {
     workspaceReads: Array<{ runId: string; path: string }>;
   };
   setMessages: (next: RawChatMessage[]) => void;
+  setActiveChat: (nextChatId: string, nextMessages: RawChatMessage[]) => void;
   resetCurrentHandleCalls: () => void;
   resetWorkspaceReads: () => void;
 }
 
 function createHostBoundary(options: HostBoundaryOptions = {}): HostBoundary {
-  const stableChatId = options.stableChatId ?? 'chat-e2e-alpha';
+  let currentStableChatId = options.stableChatId ?? 'chat-e2e-alpha';
   const store = createFakeExtensionStore();
   const messages: RawChatMessage[] = [...(options.messages ?? [])];
   const eventsByRun: Record<string, AgentRunEvent[]> = { ...(options.eventsByRun ?? {}) };
@@ -260,7 +261,7 @@ function createHostBoundary(options: HostBoundaryOptions = {}): HostBoundary {
   };
 
   const handle: ChatHandle = {
-    stableId: async () => stableChatId,
+    stableId: async () => currentStableChatId,
     history: {
       tail: async ({ limit }): Promise<ChatHistoryPage> => {
         const start = Math.max(0, messages.length - limit);
@@ -290,7 +291,7 @@ function createHostBoundary(options: HostBoundaryOptions = {}): HostBoundary {
         ref: () => ({
           kind: 'character',
           characterId: 'char-e2e',
-          fileName: stableChatId,
+          fileName: currentStableChatId,
         }),
         handle: () => {
           counts.currentHandleCalls += 1;
@@ -367,7 +368,7 @@ function createHostBoundary(options: HostBoundaryOptions = {}): HostBoundary {
     name2: 'Guide',
     groupId: options.groupId ?? null,
     characterId: 0,
-    chatId: stableChatId,
+    chatId: currentStableChatId,
     powerUserSettings: {
       experimental_macro_engine: true,
     },
@@ -461,6 +462,11 @@ function createHostBoundary(options: HostBoundaryOptions = {}): HostBoundary {
     counts,
     setMessages(next) {
       messages.splice(0, messages.length, ...next);
+    },
+    setActiveChat(nextChatId, nextMessages) {
+      currentStableChatId = nextChatId;
+      stContext.chatId = nextChatId;
+      messages.splice(0, messages.length, ...nextMessages);
     },
     resetCurrentHandleCalls() {
       counts.currentHandleCalls = 0;
@@ -719,6 +725,10 @@ describe('tt-persist-reader v0.3.0 real cross-module E2E acceptance suite', () =
       },
     });
     await controller.flush();
+    // Wait for background refreshIndexStats() triggered by P1-7 settings change before measuring prewarm reads
+    await vi.waitFor(() => {
+      expect(controller.ui.indexStatsLoading.value).toBe(false);
+    });
 
     boundary.resetWorkspaceReads();
 
@@ -1225,23 +1235,41 @@ describe('tt-persist-reader v0.3.0 real cross-module E2E acceptance suite', () =
     expect(rerankRequests).toHaveLength(3);
     expect(toolResult.ok).toBe(true);
     expect(toolResult.partial).toBe(true);
-    expect(toolResult.reasons).toContain('rerank-failed');
+    expect(toolResult.reasons).toContain('http-429');
     expect(toolResult.filePath).toBe(summaryPath);
 
-    // 4) Hits are deduplicated (no duplicate ordinals), cover all 3 queries via Round-Robin quotas,
-    //    and strictly exclude GHOST_BRANCH_ONLY_LINE even though its vector is cached in the same bucket!
+    // 4) N04 lean tool payload: renderedText carries the single copy of timeline summaries (excluding
+    //    GHOST_BRANCH_ONLY_LINE), while toolResult.hits carries ONLY lean { lineNo, ordinal, matchedQueries }!
     const ordinals = toolResult.hits.map((h) => h.ordinal);
     expect(new Set(ordinals).size).toBe(ordinals.length);
     expect(toolResult.hits.some((h) => h.matchedQueries.includes(0))).toBe(true);
     expect(toolResult.hits.some((h) => h.matchedQueries.includes(1))).toBe(true);
     expect(toolResult.hits.some((h) => h.matchedQueries.includes(2))).toBe(true);
+    for (const hit of toolResult.hits) {
+      expect(Object.keys(hit).sort()).toEqual(['lineNo', 'matchedQueries', 'ordinal']);
+      expect('text' in hit).toBe(false);
+      expect('contextBefore' in hit).toBe(false);
+      expect('contextAfter' in hit).toBe(false);
+    }
+    expect(toolResult.renderedText).toContain('harbor_pact');
+    expect(toolResult.renderedText).toContain('clocktower_key');
+    expect(toolResult.renderedText).toContain('mountain_oath');
     expect(toolResult.renderedText).not.toContain('GHOST_BRANCH_ONLY_LINE');
-    expect(toolResult.hits.every((h) => !h.text.includes('GHOST_BRANCH_ONLY_LINE'))).toBe(true);
 
-    // Inspect trace scores: Q0 & Q2 have finite rerank scores, Q1 has rerankFallback === true
+    // Inspect internal trace: retains full RecallHit details (text, contextBefore, contextAfter, scores)
+    // and leaks zero API keys!
     const pullTrace = controller.runtime.getTraces('chat-pull-e2e').find((tr) => tr.kind === 'pull');
     expect(pullTrace).toBeDefined();
     expect(pullTrace!.status).toBe('partial');
+    expect(pullTrace!.hits.length).toBe(toolResult.hits.length);
+    expect(pullTrace!.hits.every((h) => typeof h.text === 'string' && h.text.length > 0)).toBe(true);
+    expect(pullTrace!.hits.every((h) => !h.text.includes('GHOST_BRANCH_ONLY_LINE'))).toBe(true);
+    expect(pullTrace!.hits.some((h) => h.contextBefore.length > 0 || h.contextAfter.length > 0)).toBe(
+      true,
+    );
+    const serializedPullTrace = JSON.stringify(pullTrace);
+    expect(serializedPullTrace).not.toContain('sk-test-pull-emb-1111');
+    expect(serializedPullTrace).not.toContain('sk-test-pull-rr-2222');
     const allScores = pullTrace!.hits.flatMap((h) => h.scores);
     const q0Scores = allScores.filter((s) => s.queryIndex === 0);
     const q1Scores = allScores.filter((s) => s.queryIndex === 1);
@@ -1617,12 +1645,17 @@ describe('tt-persist-reader v0.3.0 real cross-module E2E acceptance suite', () =
       ephemeralApiKey: SENTINEL,
     });
     expect(testResHttp.ok).toBe(false);
+    expect(testResHttp.errorCode).toBe('http-403');
 
     mode = 'test-network-fail';
     const testResNet = await controller.ui.testModel('rerank', {
       ephemeralApiKey: SENTINEL,
     });
     expect(testResNet.ok).toBe(false);
+    expect(testResNet.errorCode).toBe('network-error');
+
+    // Pull tool HTTP 401 surfaces sanitized error code 'http-401' with zero secret leakage
+    expect(toolRes.reasons).toContain('http-401');
 
     // Sanity check: SENTINEL was genuinely transmitted in Authorization header during test
     expect(seenSentinelInAuthHeader).toBeGreaterThanOrEqual(4);
@@ -1740,7 +1773,11 @@ describe('tt-persist-reader v0.3.0 real cross-module E2E acceptance suite', () =
 
       // Verify manifest.generate_interceptor matches window global installed by src/index.ts
       const interceptorName = manifest.generate_interceptor!;
-      expect(typeof (window as unknown as Record<string, unknown>)[interceptorName]).toBe('function');
+      await vi.waitFor(() => {
+        expect(typeof (window as unknown as Record<string, unknown>)[interceptorName]).toBe(
+          'function',
+        );
+      });
 
       expect(boundary.counts.providerRegistrations).toBe(1);
       expect(boundary.counts.macroRegistrations.persist_summaries).toBe(1);
@@ -1884,5 +1921,717 @@ describe('tt-persist-reader v0.3.0 real cross-module E2E acceptance suite', () =
     } finally {
       entryMod.dispose();
     }
+  });
+
+  // -------------------------------------------------------------------------
+  // v0.3.2 N01: Pre-load toggle merges onto persisted settings without wiping custom values
+  // -------------------------------------------------------------------------
+  it('N01: toggling enabled before async load() completes merges onto persisted settings without wiping custom model/topK/credentialStorage', async () => {
+    const boundary = createHostBoundary({
+      stableChatId: 'chat-n01',
+      messages: [
+        makeUserMessage('Init'),
+        makeCommittedAssistantMessage('run-n01', 'state-n01', { baseStateId: null }),
+      ],
+    });
+
+    await boundary.store.api.setJson({
+      namespace: 'tt-persist-reader',
+      table: RECALL_SETTINGS_TABLE,
+      key: 'settings',
+      value: {
+        schemaVersion: 1,
+        enabled: false,
+        credentialStorage: 'session',
+        pull: {
+          enabled: true,
+          topK: 7,
+          excludeRecentLines: 25,
+          contextLines: 2,
+          maxTotalHits: 12,
+          maxTotalChars: 6000,
+          allowCustomFilePath: false,
+        },
+        embedding: {
+          endpoint: 'https://custom-n01.example/v1',
+          model: 'custom-persisted-model-n01',
+          dimensions: 512,
+          batchSize: 16,
+          useProxy: false,
+        },
+      },
+    });
+
+    let markSettingsReadEntered!: () => void;
+    let releaseSettingsRead!: () => void;
+    const settingsReadEntered = new Promise<void>((r) => {
+      markSettingsReadEntered = r;
+    });
+    const settingsReadGate = new Promise<void>((r) => {
+      releaseSettingsRead = r;
+    });
+
+    const origTryGetJson = boundary.store.api.tryGetJson.bind(boundary.store.api);
+    let gatedOnce = false;
+    boundary.store.api.tryGetJson = vi.fn(async (req) => {
+      if (!gatedOnce && req.table === RECALL_SETTINGS_TABLE && req.key === 'settings') {
+        gatedOnce = true;
+        markSettingsReadEntered();
+        await settingsReadGate;
+      }
+      return await origTryGetJson(req);
+    });
+
+    const controller = createRecallController({
+      host: createHostClient(),
+      readerController: { open: vi.fn(async () => {}) },
+    });
+    activeControllers.push(controller);
+
+    const initPromise = controller.initialize();
+    await settingsReadEntered;
+
+    // User toggles enabled ON while initial async load() is still in flight
+    const togglePromise = controller.ui.updateSettings({ enabled: true });
+
+    releaseSettingsRead();
+    await Promise.all([initPromise, togglePromise]);
+    await controller.flush();
+
+    expect(controller.ui.settings.enabled).toBe(true);
+    expect(controller.ui.settings.embedding.model).toBe('custom-persisted-model-n01');
+    expect(controller.ui.settings.embedding.endpoint).toBe('https://custom-n01.example/v1');
+    expect(controller.ui.settings.embedding.dimensions).toBe(512);
+    expect(controller.ui.settings.pull.topK).toBe(7);
+    expect(controller.ui.settings.credentialStorage).toBe('session');
+
+    const runtimeSettings = controller.runtime.getSettings();
+    expect(runtimeSettings.enabled).toBe(true);
+    expect(runtimeSettings.embedding.model).toBe('custom-persisted-model-n01');
+    expect(runtimeSettings.pull.topK).toBe(7);
+    expect(runtimeSettings.credentialStorage).toBe('session');
+
+    const persisted = await origTryGetJson({
+      namespace: 'tt-persist-reader',
+      table: RECALL_SETTINGS_TABLE,
+      key: 'settings',
+    });
+    expect(persisted.found).toBe(true);
+    expect(persisted.value).toMatchObject({
+      enabled: true,
+      credentialStorage: 'session',
+      pull: expect.objectContaining({ topK: 7 }),
+      embedding: expect.objectContaining({
+        endpoint: 'https://custom-n01.example/v1',
+        model: 'custom-persisted-model-n01',
+        dimensions: 512,
+      }),
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // v0.3.2 N02 / P1-1: Immediate model switch + clearVectorCache('old-models')
+  //                    & immediate testModel surviving 120ms disk debounce
+  // -------------------------------------------------------------------------
+  it('N02/P1-1: switching model A -> B and immediately clearing old-models deletes A and preserves B; immediate testModel is not aborted by 120ms disk debounce', async () => {
+    const summaryPath = 'persist/summaries.md';
+    const summariesText = [
+      'Line 1: ancient_lighthouse beacon log.',
+      'Line 2: harbor_pact seal archive.',
+      'Line 3: silver_compass bearings record.',
+      'Line 4: mountain_oath chronicle.',
+    ].join('\n');
+
+    const boundary = createHostBoundary({
+      stableChatId: 'chat-n02-p11',
+      messages: [
+        makeUserMessage('Init'),
+        makeCommittedAssistantMessage('run-n02', 'state-n02', { baseStateId: null }),
+      ],
+      eventsByRun: {
+        'run-n02': makeCommitEvents('state-n02', null, summaryPath, summariesText),
+      },
+      filesByRun: {
+        'run-n02': { [summaryPath]: summariesText },
+      },
+    });
+
+    let slowTestDelayMs = 0;
+    let testAbortedByDebounce = false;
+    const seenTestRequests: Array<{ url: string; model: string }> = [];
+
+    const fetchMock: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      const inputs = (body.input as string[]) ?? [];
+      const dims = typeof body.dimensions === 'number' ? body.dimensions : 8;
+
+      if (slowTestDelayMs > 0) {
+        seenTestRequests.push({ url, model: String(body.model ?? '') });
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => {
+            testAbortedByDebounce = true;
+            clearTimeout(timer);
+            const err = new Error('Request aborted');
+            err.name = 'AbortError';
+            reject(err);
+          };
+          const timer = setTimeout(() => {
+            init?.signal?.removeEventListener('abort', onAbort);
+            resolve();
+          }, slowTestDelayMs);
+          if (init?.signal?.aborted) {
+            onAbort();
+            return;
+          }
+          init?.signal?.addEventListener('abort', onAbort, { once: true });
+        });
+      }
+
+      return jsonResponse({
+        data: inputs.map((text, index) => ({
+          index,
+          embedding: embedVectorForText(text, dims),
+        })),
+      });
+    });
+
+    const controller = createRecallController({
+      host: createHostClient(),
+      readerController: { open: vi.fn(async () => {}) },
+      fetchImpl: fetchMock,
+    });
+    activeControllers.push(controller);
+
+    await controller.initialize();
+    await controller.ui.saveCredential('embedding', 'sk-test-n02-key-1234');
+
+    const modelA = {
+      endpoint: 'https://emb.example/v1',
+      model: 'emb-model-a',
+      dimensions: 4,
+      batchSize: 16,
+      useProxy: true,
+    };
+    const modelB = {
+      endpoint: 'https://emb.example/v1',
+      model: 'emb-model-b',
+      dimensions: 8,
+      batchSize: 16,
+      useProxy: true,
+    };
+
+    // Build real vector buckets for BOTH Model A (4d) and Model B (8d)
+    await controller.ui.updateSettings({ enabled: true, embedding: modelA });
+    await controller.ui.startRebuild();
+    expect(controller.ui.indexStats.value?.indexedUnique).toBe(4);
+    expect(controller.ui.indexStats.value?.actualDimensions).toBe(4);
+
+    await controller.ui.updateSettings({ embedding: modelB });
+    await controller.ui.startRebuild();
+    expect(controller.ui.indexStats.value?.indexedUnique).toBe(4);
+    expect(controller.ui.indexStats.value?.actualDimensions).toBe(8);
+    expect(controller.ui.indexStats.value?.oldModelBuckets).toBe(1);
+
+    // Switch back to Model A, then switch A -> B and IMMEDIATELY clear old-models (0ms, before 120ms debounce)
+    await controller.ui.updateSettings({ embedding: modelA });
+    await controller.ui.refreshIndexStats();
+    expect(controller.ui.indexStats.value?.actualDimensions).toBe(4);
+    expect(controller.ui.indexStats.value?.oldModelBuckets).toBe(1);
+
+    const switchToB = controller.ui.updateSettings({ embedding: modelB });
+    await controller.ui.clearVectorCache('old-models');
+    await switchToB;
+
+    // Model B is preserved, Model A is deleted!
+    expect(controller.ui.indexStats.value?.indexedUnique).toBe(4);
+    expect(controller.ui.indexStats.value?.actualDimensions).toBe(8);
+    expect(controller.ui.indexStats.value?.oldModelBuckets).toBe(0);
+    expect(controller.ui.indexStats.value?.oldModelEntries).toBe(0);
+    const remainingVectorTables = boundary.store
+      .getAllJsonTables('tt-persist-reader')
+      .filter((t) => t.startsWith('recall-v1-'));
+    expect(remainingVectorTables).toHaveLength(1);
+
+    // P1-1: Edit settings and immediately call testModel while disk save debounces at 120ms -> NOT aborted!
+    slowTestDelayMs = 180;
+    const editPromise = controller.ui.updateSettings({
+      embedding: {
+        ...modelB,
+        endpoint: 'https://emb-p11-fresh.example/v1',
+        model: 'emb-p11-fresh-model',
+      },
+    });
+    const testResult = await controller.ui.testModel('embedding');
+    await editPromise;
+    await controller.flush();
+
+    expect(testAbortedByDebounce).toBe(false);
+    expect(testResult.ok).toBe(true);
+    expect(testResult.dimensions).toBe(8);
+    expect(seenTestRequests).toHaveLength(1);
+    expect(seenTestRequests[0].url).toContain('emb-p11-fresh.example');
+    expect(seenTestRequests[0].model).toBe('emb-p11-fresh-model');
+  });
+
+  // -------------------------------------------------------------------------
+  // v0.3.2 P0-3: Chat switch cancels in-flight rebuild/sandbox & clearVectorCache('current-chat')
+  //              always targets the live active chat, never a stale cached chat ID
+  // -------------------------------------------------------------------------
+  it('P0-3: switching chats cancels in-flight rebuild & sandbox and clearVectorCache(current-chat) clears the live active chat, never a stale cached chat ID', async () => {
+    const summaryPath = 'persist/summaries.md';
+    const alphaTextV1 = [
+      'Alpha #1: ancient_lighthouse foundation.',
+      'Alpha #2: harbor_pact prologue.',
+      'Alpha #3: clocktower_key blueprint.',
+    ].join('\n');
+    const alphaTextV2 = `${alphaTextV1}\nAlpha #4: silver_compass new unindexed line.`;
+    const betaText = [
+      'Beta #1: mountain_oath pact.',
+      'Beta #2: obsidian_seal discovery.',
+      'Beta #3: ancient_lighthouse twin tower.',
+    ].join('\n');
+
+    const alphaMsgsV1 = [
+      makeUserMessage('Alpha init'),
+      makeCommittedAssistantMessage('run-p03-a1', 'state-p03-a1', { baseStateId: null }),
+    ];
+    const alphaMsgsV2 = [
+      ...alphaMsgsV1,
+      makeUserMessage('Alpha turn 2'),
+      makeCommittedAssistantMessage('run-p03-a2', 'state-p03-a2', { baseStateId: 'state-p03-a1' }),
+    ];
+    const betaMsgs = [
+      makeUserMessage('Beta init'),
+      makeCommittedAssistantMessage('run-p03-b1', 'state-p03-b1', { baseStateId: null }),
+    ];
+
+    const boundary = createHostBoundary({
+      stableChatId: 'chat-p03-alpha',
+      messages: alphaMsgsV1,
+      eventsByRun: {
+        'run-p03-a1': makeCommitEvents('state-p03-a1', null, summaryPath, alphaTextV1),
+        'run-p03-a2': makeCommitEvents('state-p03-a2', 'state-p03-a1', summaryPath, alphaTextV2),
+        'run-p03-b1': makeCommitEvents('state-p03-b1', null, summaryPath, betaText),
+      },
+      filesByRun: {
+        'run-p03-a1': { [summaryPath]: alphaTextV1 },
+        'run-p03-a2': { [summaryPath]: alphaTextV2 },
+        'run-p03-b1': { [summaryPath]: betaText },
+      },
+    });
+
+    let gateActive = false;
+    const gatedSignals: AbortSignal[] = [];
+    const gatedReleases: Array<() => void> = [];
+
+    const fetchMock: typeof fetch = vi.fn(async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      const inputs = (body.input as string[]) ?? [];
+      const dims = typeof body.dimensions === 'number' ? body.dimensions : 8;
+
+      if (gateActive) {
+        const sig = init?.signal;
+        if (sig) gatedSignals.push(sig);
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => {
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            reject(err);
+          };
+          if (sig?.aborted) {
+            onAbort();
+            return;
+          }
+          sig?.addEventListener('abort', onAbort, { once: true });
+          gatedReleases.push(() => {
+            sig?.removeEventListener('abort', onAbort);
+            resolve();
+          });
+        });
+      }
+
+      return jsonResponse({
+        data: inputs.map((text, index) => ({
+          index,
+          embedding: embedVectorForText(text, dims),
+        })),
+      });
+    });
+
+    const controller = createRecallController({
+      host: createHostClient(),
+      readerController: { open: vi.fn(async () => {}) },
+      fetchImpl: fetchMock,
+    });
+    activeControllers.push(controller);
+
+    await controller.initialize();
+    await controller.ui.saveCredential('embedding', 'sk-test-p03-key-1234');
+    await controller.ui.updateSettings({
+      enabled: true,
+      embedding: {
+        endpoint: 'https://emb.example/v1',
+        model: 'emb-p03',
+        dimensions: 8,
+        batchSize: 16,
+        useProxy: true,
+      },
+    });
+
+    // Populate real cached vector buckets for BOTH chat-p03-alpha (3 lines) and chat-p03-beta (3 lines)
+    await controller.ui.startRebuild();
+    expect(controller.ui.indexStats.value?.stableChatId).toBe('chat-p03-alpha');
+    expect(controller.ui.indexStats.value?.indexedUnique).toBe(3);
+
+    boundary.setActiveChat('chat-p03-beta', betaMsgs);
+    await boundary.emitAsync('chat_id_changed');
+    await vi.waitFor(() => {
+      expect(controller.ui.currentChatId.value).toBe('chat-p03-beta');
+      expect(controller.ui.indexStats.value?.stableChatId).toBe('chat-p03-beta');
+    });
+    await controller.ui.startRebuild();
+    expect(controller.ui.indexStats.value?.indexedUnique).toBe(3);
+
+    // Switch back to chat-p03-alpha with 1 new pending line so non-force rebuild preserves lines 1-3 while blocking on line 4
+    boundary.setActiveChat('chat-p03-alpha', alphaMsgsV2);
+    await boundary.emitAsync('chat_id_changed');
+    await vi.waitFor(() => {
+      expect(controller.ui.currentChatId.value).toBe('chat-p03-alpha');
+      expect(controller.ui.indexStats.value?.stableChatId).toBe('chat-p03-alpha');
+      expect(controller.ui.indexStats.value?.pendingUnique).toBe(1);
+    });
+
+    // Arm gate and launch BOTH rebuild and sandbox search concurrently on chat-p03-alpha
+    gateActive = true;
+    const rebuildPromise = controller.ui.startRebuild();
+    const sandboxPromise = controller.ui.runSandboxSearch({
+      queries: ['ancient_lighthouse'],
+      topK: 2,
+      excludeRecentLines: 0,
+      contextLines: 0,
+    });
+
+    await vi.waitFor(() => {
+      expect(gatedSignals.length).toBeGreaterThanOrEqual(2);
+    });
+
+    // Switch host chat to chat-p03-beta while BOTH operations are in-flight
+    gateActive = false;
+    boundary.setActiveChat('chat-p03-beta', betaMsgs);
+    await boundary.emitAsync('chat_id_changed');
+
+    // In-flight rebuild & sandbox signals are cancelled immediately and UI state resets cleanly
+    expect(gatedSignals.every((sig) => sig.aborted)).toBe(true);
+    expect(controller.ui.sandboxRunning.value).toBe(false);
+    expect(controller.ui.rebuildProgress.value.phase).toBe('idle');
+
+    while (gatedReleases.length > 0) {
+      gatedReleases.shift()!();
+    }
+    await Promise.all([rebuildPromise, sandboxPromise]);
+
+    await vi.waitFor(() => {
+      expect(controller.ui.currentChatId.value).toBe('chat-p03-beta');
+      expect(controller.ui.indexStats.value?.stableChatId).toBe('chat-p03-beta');
+      expect(controller.ui.indexStats.value?.indexedUnique).toBe(3);
+    });
+    expect(controller.ui.sandboxResult.value).toBeNull();
+
+    // Plant stale chat-p03-alpha ID into indexStats while live chat is chat-p03-beta
+    controller.ui.indexStats.value = {
+      ...controller.ui.indexStats.value!,
+      stableChatId: 'chat-p03-alpha',
+    };
+
+    // clearVectorCache('current-chat') MUST resolve live chat-p03-beta and NEVER touch chat-p03-alpha!
+    await controller.ui.clearVectorCache('current-chat');
+    expect(controller.ui.indexStats.value?.stableChatId).toBe('chat-p03-beta');
+    expect(controller.ui.indexStats.value?.indexedUnique).toBe(0);
+
+    // Switch back to chat-p03-alpha and confirm its cached 3 vectors are STILL intact
+    boundary.setActiveChat('chat-p03-alpha', alphaMsgsV2);
+    await boundary.emitAsync('chat_id_changed');
+    await vi.waitFor(() => {
+      expect(controller.ui.indexStats.value?.stableChatId).toBe('chat-p03-alpha');
+      expect(controller.ui.indexStats.value?.indexedUnique).toBe(3);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // v0.3.2 P1-3 / P1-4: Exact rendered maxTotalChars budget (including [L...] headers)
+  //                     and RRF logical-line deduplication for long multi-chunk lines
+  // -------------------------------------------------------------------------
+  it('P1-3/P1-4: enforces exact rendered maxTotalChars including [L...] headers and deduplicates long multi-chunk lines per logical ordinal in RRF', async () => {
+    const summaryPath = 'persist/memory/summaries.md';
+    // >500 chars with punctuation breaks so parseSummaryDocument splits ordinal 1 into 3+ chunks,
+    // each matching ancient_lighthouse (and including astral emoji to verify surrogate-safe cropping).
+    const longLine1 = [
+      'ChunkA: ancient_lighthouse lantern was lit during the gale, casting amber beams across the outer reef and warning every vessel near the shoals.',
+      'ChunkB: ancient_lighthouse keeper carved the secret meridian code beside the bronze telescope while tides rose past the lower seawall. 🏮✨',
+      'ChunkC: ancient_lighthouse chronicle concludes with the twin bell signal recorded before midnight by the watchtower apprentice.',
+    ].join(' ');
+    const line2 =
+      'Line2: ancient_lighthouse ledger entry two notes the harbor_pact messenger arriving at dawn with sealed orders.';
+    const line3 =
+      'Line3: routine supply manifest listing rope, lamp oil, flour sacks, and spare compass needles stored in the cellar.';
+    const line4 =
+      'Line4: calm morning weather report with clear visibility across the eastern straits and quiet dockyards.';
+
+    // Blank lines ensure physical lineNo !== logical ordinal (L1->ord1, L3->ord2, L5->ord3, L6->ord4)
+    const summariesText = [longLine1, '', line2, '', line3, line4].join('\n');
+    const snapshotJson = JSON.stringify({
+      baseStateId: 'state-p13',
+      files: [
+        {
+          path: summaryPath,
+          sha256: computeContentHash(summariesText),
+          bytes: new TextEncoder().encode(summariesText).byteLength,
+        },
+      ],
+      directories: ['persist/memory'],
+    });
+
+    const boundary = createHostBoundary({
+      stableChatId: 'chat-p13-p14',
+      messages: [
+        makeUserMessage('Init'),
+        makeCommittedAssistantMessage('run-p13', 'state-p13', { baseStateId: null }),
+      ],
+      eventsByRun: {
+        'run-p13': makeCommitEvents('state-p13', null, summaryPath, summariesText),
+        'run-p13-pull': [],
+      },
+      filesByRun: {
+        'run-p13': { [summaryPath]: summariesText },
+        'run-p13-pull': {
+          'input/persist_snapshot.json': snapshotJson,
+          [summaryPath]: summariesText,
+        },
+      },
+    });
+
+    const fetchMock: typeof fetch = vi.fn(async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      const inputs = (body.input as string[]) ?? [];
+      const dims = typeof body.dimensions === 'number' ? body.dimensions : 8;
+      return jsonResponse({
+        data: inputs.map((text, index) => ({
+          index,
+          embedding: embedVectorForText(text, dims),
+        })),
+      });
+    });
+
+    const controller = createRecallController({
+      host: createHostClient(),
+      readerController: { open: vi.fn(async () => {}) },
+      fetchImpl: fetchMock,
+    });
+    activeControllers.push(controller);
+
+    await controller.initialize();
+    await controller.ui.saveCredential('embedding', 'sk-test-p13-key-1234');
+    await controller.ui.updateSettings({
+      enabled: true,
+      pull: {
+        enabled: true,
+        topK: 2,
+        excludeRecentLines: 0,
+        contextLines: 1,
+        maxTotalHits: 6,
+        maxTotalChars: 680,
+        allowCustomFilePath: false,
+      },
+      embedding: {
+        endpoint: 'https://emb.example/v1',
+        model: 'emb-p13',
+        dimensions: 8,
+        batchSize: 16,
+        useProxy: true,
+      },
+      rerank: {
+        ...controller.ui.settings.rerank,
+        enabled: false,
+      },
+    });
+
+    // Rebuild and verify longLine1 actually produced multiple sub-chunks (uniqueEntries > totalLogicalLines)
+    await controller.ui.startRebuild();
+    expect(controller.ui.indexStats.value?.totalLogicalLines).toBe(4);
+    expect(controller.ui.indexStats.value?.uniqueEntries).toBeGreaterThanOrEqual(6);
+
+    const tool = boundary.getTool(SEARCH_SUMMARIES_TOOL_ID)!;
+
+    // Part A: P1-4 logical-line dedup + P1-3 exact multi-hit rendered budget (680 chars including [L...] headers)
+    const multiHitRes = (await tool.execute(
+      { queries: ['ancient_lighthouse'], topK: 2, excludeRecentLines: 0, contextLines: 1 },
+      {
+        runId: 'run-p13-pull',
+        invocationId: 'inv-p13-a',
+        signal: new AbortController().signal,
+        target: { kind: 'chat', stableChatId: 'chat-p13-p14' },
+      },
+    )) as SearchSummariesToolResponse;
+
+    expect(multiHitRes.ok).toBe(true);
+    const ordinals = multiHitRes.hits.map((h) => h.ordinal);
+    expect(new Set(ordinals).size).toBe(ordinals.length);
+    // Ordinal 1's 3 sub-chunks were deduplicated to 1 logical hit so ordinal 2 also fits in topK=2!
+    expect(ordinals).toContain(1);
+    expect(ordinals).toContain(2);
+    expect(multiHitRes.renderedText.length).toBeLessThanOrEqual(680);
+    expect(multiHitRes.renderedText).toMatch(/^\[L\d+(?:-L\d+)?\]\n/);
+
+    // Part B: P1-3 tight single-hit crop budget (200 chars, strictly smaller than longLine1's ~420 chars)
+    await controller.ui.updateSettings({
+      pull: {
+        ...controller.ui.settings.pull,
+        maxTotalChars: 200,
+      },
+    });
+    const tightRes = (await tool.execute(
+      { queries: ['ancient_lighthouse'], topK: 2, excludeRecentLines: 0, contextLines: 1 },
+      {
+        runId: 'run-p13-pull',
+        invocationId: 'inv-p13-b',
+        signal: new AbortController().signal,
+        target: { kind: 'chat', stableChatId: 'chat-p13-p14' },
+      },
+    )) as SearchSummariesToolResponse;
+
+    expect(tightRes.ok).toBe(true);
+    expect(tightRes.hits).toHaveLength(1);
+    expect(tightRes.renderedText.length).toBeGreaterThan(0);
+    expect(tightRes.renderedText.length).toBeLessThanOrEqual(200);
+    expect(tightRes.renderedText).toMatch(/^\[L\d+\]\n/);
+    // Verify surrogate-safe cropping (zero unpaired UTF-16 surrogates)
+    expect(
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(
+        tightRes.renderedText,
+      ),
+    ).toBe(false);
+  });
+
+  // -------------------------------------------------------------------------
+  // v0.3.2 P1-6: Force rebuild recovers cleanly from auto-dimension drift & corrupted shard
+  // -------------------------------------------------------------------------
+  it('P1-6: rebuild recovers cleanly from auto-dimension drift and force rebuild recovers cleanly from a corrupted shard on disk', async () => {
+    const summaryPath = 'persist/summaries.md';
+    const summariesText = [
+      'Entry 1: ancient_lighthouse keeper watch log.',
+      'Entry 2: harbor_pact seal verification.',
+      'Entry 3: clocktower_key cellar vault.',
+      'Entry 4: silver_compass storm navigation.',
+    ].join('\n');
+
+    const boundary = createHostBoundary({
+      stableChatId: 'chat-p16',
+      messages: [
+        makeUserMessage('Init'),
+        makeCommittedAssistantMessage('run-p16', 'state-p16', { baseStateId: null }),
+      ],
+      eventsByRun: {
+        'run-p16': makeCommitEvents('state-p16', null, summaryPath, summariesText),
+      },
+      filesByRun: {
+        'run-p16': { [summaryPath]: summariesText },
+      },
+    });
+
+    let providerDims = 4;
+    const fetchMock: typeof fetch = vi.fn(async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      const inputs = (body.input as string[]) ?? [];
+      return jsonResponse({
+        data: inputs.map((text, index) => ({
+          index,
+          embedding: embedVectorForText(text, providerDims),
+        })),
+      });
+    });
+
+    const controller1 = createRecallController({
+      host: createHostClient(),
+      readerController: { open: vi.fn(async () => {}) },
+      fetchImpl: fetchMock,
+    });
+    activeControllers.push(controller1);
+
+    await controller1.initialize();
+    await controller1.ui.saveCredential('embedding', 'sk-test-p16-key-1234');
+    await controller1.ui.updateSettings({
+      enabled: true,
+      embedding: {
+        endpoint: 'https://emb.example/v1',
+        model: 'emb-p16-auto',
+        dimensions: null,
+        batchSize: 16,
+        useProxy: true,
+      },
+    });
+
+    // Step 1: Initial build with auto dimensions (provider returns 4d)
+    await controller1.ui.startRebuild();
+    expect(controller1.ui.rebuildProgress.value.phase).toBe('done');
+    expect(controller1.ui.indexStats.value?.actualDimensions).toBe(4);
+    expect(controller1.ui.indexStats.value?.indexedUnique).toBe(4);
+
+    // Step 2 (Auto-dimension drift): Provider silently drifts from 4d -> 8d under dimensions: null
+    providerDims = 8;
+    await controller1.ui.startRebuild();
+    expect(controller1.ui.rebuildProgress.value.phase).toBe('done');
+    expect(controller1.ui.indexStats.value?.actualDimensions).toBe(8);
+    expect(controller1.ui.indexStats.value?.indexedUnique).toBe(4);
+
+    await controller1.flush();
+    controller1.dispose();
+
+    // Step 3 (Corrupted shard on disk): Truncate stored shard .bin blob to 3 invalid bytes
+    const nsBlobs = boundary.store.blobData.get('tt-persist-reader')!;
+    let corruptedCount = 0;
+    for (const [tableName, tableMap] of nsBlobs.entries()) {
+      if (!tableName.startsWith('recall-v1-')) continue;
+      for (const blobKey of tableMap.keys()) {
+        if (blobKey.startsWith('shard-') && blobKey.endsWith('.bin')) {
+          tableMap.set(blobKey, new Uint8Array([1, 2, 3]));
+          corruptedCount += 1;
+        }
+      }
+    }
+    expect(corruptedCount).toBeGreaterThan(0);
+
+    // Boot a fresh controller with a fresh store wrapper (simulating cold reload with empty in-memory VectorStore LRU)
+    boundary.api.extension.store = { ...boundary.store.api };
+    const controller2 = createRecallController({
+      host: createHostClient(),
+      readerController: { open: vi.fn(async () => {}) },
+      fetchImpl: fetchMock,
+    });
+    activeControllers.push(controller2);
+
+    await controller2.initialize();
+
+    // Non-force rebuild surfaces invalid-shard error cleanly
+    await controller2.ui.startRebuild();
+    expect(controller2.ui.rebuildProgress.value.phase).toBe('error');
+    expect(controller2.ui.rebuildProgress.value.message).toBe('invalid-shard');
+
+    // Force rebuild discards corrupted bucket, re-embeds cleanly, and restores healthy search!
+    await controller2.ui.startRebuild({ force: true });
+    expect(controller2.ui.rebuildProgress.value.phase).toBe('done');
+    expect(controller2.ui.indexStats.value?.indexedUnique).toBe(4);
+    expect(controller2.ui.indexStats.value?.actualDimensions).toBe(8);
+
+    const searchAfterRecovery = await controller2.ui.runSandboxSearch({
+      queries: ['ancient_lighthouse'],
+      topK: 2,
+      excludeRecentLines: 0,
+      contextLines: 0,
+    });
+    expect(searchAfterRecovery).not.toBeNull();
+    expect(searchAfterRecovery!.hits.length).toBeGreaterThan(0);
+    expect(searchAfterRecovery!.partial).toBe(false);
+    expect(searchAfterRecovery!.renderedText).toContain('ancient_lighthouse');
   });
 });

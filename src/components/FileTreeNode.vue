@@ -51,7 +51,7 @@ function onClick() {
         'is-dir': node.kind === 'directory',
         'is-file': node.kind === 'file',
         'is-selected': node.kind === 'file' && node.path === selectedPath,
-        'is-deleted': diffKind === 'deleted',
+        'is-deleted': node.kind === 'file' && diffKind === 'deleted',
       }"
       :style="{ paddingLeft: `${8 + depth * 15}px` }"
       :title="node.path"
@@ -89,7 +89,7 @@ function onClick() {
     <div v-if="node.kind === 'directory' && open && node.children.length > 0" class="ttpr-tree-children">
       <FileTreeNode
         v-for="child in node.children"
-        :key="child.path"
+        :key="`${child.kind}:${child.path}`"
         :node="child"
         :depth="depth + 1"
         :selected-path="selectedPath"

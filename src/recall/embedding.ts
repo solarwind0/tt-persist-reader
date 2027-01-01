@@ -1,5 +1,7 @@
 import type { EmbeddingConfig, ModelServiceKind, RecallHostPort } from './contracts';
-import { checkBudget, parallelFor, RecallError, withinBudget, type Budget } from './deadline';
+import { checkBudget, parallelFor, reasonOf, RecallError, withinBudget, type Budget } from './deadline';
+import { getEffectiveEmbeddingBatchSize, normalizeQueryInstruction } from './defaults';
+import { limitQueryBody } from './query-builder';
 import { computeContentHash } from './summary-parser';
 
 export function normalizeModelEndpoint(raw: string, service: ModelServiceKind) {
@@ -9,8 +11,9 @@ export function normalizeModelEndpoint(raw: string, service: ModelServiceKind) {
 }
 
 export function formatQueryForEmbedding(query: string, instruction?: string): string {
-  const trimmed = instruction?.trim();
-  return trimmed ? `Instruct: ${trimmed}\nQuery: ${query}` : query;
+  const trimmed = normalizeQueryInstruction(instruction);
+  const prefix = trimmed ? 'Instruct: ' + trimmed + '\nQuery: ' : '';
+  return prefix + limitQueryBody(query, prefix);
 }
 
 export function computeModelFingerprint(config: Pick<EmbeddingConfig, 'endpoint' | 'model' | 'dimensions'>) {
@@ -51,7 +54,7 @@ function parseBatch(raw: unknown, count: number, dimensions: number | null) {
 
 function rateLimited(error: unknown) {
   const info = error as { status?: number; statusCode?: number; code?: string };
-  return info?.status === 429 || info?.statusCode === 429 || info?.code === '429'
+  return info?.status === 429 || info?.statusCode === 429 || info?.code === '429' || info?.code === 'http-429'
     || (error instanceof Error && /\b429\b|rate.limit/i.test(error.message));
 }
 
@@ -69,7 +72,9 @@ async function batch(input: readonly string[], config: EmbeddingConfig, call: Mo
     } catch (error) {
       if (!rateLimited(error)) throw error;
       const delay = 100 * 2 ** attempt;
-      if (attempt >= 2 || performance.now() + delay >= call.deadline) throw new RecallError('embedding-rate-limit');
+      if (attempt >= 2 || performance.now() + delay >= call.deadline) {
+        throw new RecallError(reasonOf(error, 'embedding-rate-limit'));
+      }
       await withinBudget(call, signal => new Promise<void>(resolve => {
         const timer = setTimeout(resolve, delay);
         signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
@@ -87,7 +92,7 @@ export async function embedTexts(
   const prepared = role === 'query'
     ? texts.map(text => formatQueryForEmbedding(text, config.queryInstruction))
     : texts;
-  const size = Math.max(1, Math.trunc(config.batchSize || 10));
+  const size = getEffectiveEmbeddingBatchSize(config);
   const result: Float32Array[] = [];
   let dimensions = config.dimensions;
   await withinBudget(call, signal => parallelFor(Math.ceil(prepared.length / size), 2, async index => {

@@ -27,6 +27,10 @@ export interface GenerationFrame {
   originalLastRunId: string | null;
   originalLastStateId: string | null;
   latestUserMessage: string;
+  /** Monotonic performance.now() prewarm deadline captured at generation entry */
+  prewarmDeadline?: number;
+  /** True when prewarm ran in GENERATE_AFTER_DATA fallback without generate_interceptor */
+  latePrewarm?: boolean;
 }
 
 export interface RecallBase {
@@ -71,6 +75,10 @@ export interface SummaryEntry {
   hash: string;
   /** UTF-8 byte length of normalized embedding text */
   byteLength: number;
+  /** Inclusive code-unit start offset of this sub-chunk inside lineText */
+  charStart?: number;
+  /** Exclusive code-unit end offset of this sub-chunk inside lineText */
+  charEnd?: number;
 }
 
 export interface SummaryDocument {
@@ -81,6 +89,10 @@ export interface SummaryDocument {
   entries: readonly SummaryEntry[];
   /** Non-empty logical lines in chronological order (1 entry per logical line) */
   logicalLines: readonly { lineNo: number; ordinal: number; text: string }[];
+  /** True when running event replay hit pagination/budget limits or page read errors */
+  incomplete?: boolean;
+  /** Machine-readable reason when incomplete is true (e.g. 'events-truncated') */
+  incompleteReason?: string;
 }
 
 export interface FrozenRecallExtra {
@@ -164,6 +176,8 @@ export interface CredentialStatus {
   configured: boolean;
   storage: 'extension-store' | 'session' | 'none';
   maskedPreview?: string;
+  /** Present when credential storage could not be read or last mutation failed */
+  error?: string | null;
 }
 
 export interface RecallRequest {
@@ -246,6 +260,17 @@ export interface RecallTrace {
   reasons: string[];
 }
 
+export interface RecallAppliedParams {
+  topK: number;
+  excludeRecentLines: number;
+  contextLines: number;
+  maxTotalHits: number;
+  maxTotalChars: number;
+  rerankEnabled: boolean;
+  rerankThreshold: number | null;
+  filePath?: string;
+}
+
 export interface RecallResult {
   hits: RecallHit[];
   partial: boolean;
@@ -253,6 +278,7 @@ export interface RecallResult {
   traceId: string;
   trace: RecallTrace;
   renderedText: string;
+  appliedParams?: RecallAppliedParams;
 }
 
 export interface RebuildProgress {
@@ -292,6 +318,10 @@ export interface ModelTestResult {
   dimensions?: number;
   sampleScores?: number[];
   errorMessage?: string;
+  /** Sanitized error category/code (e.g. http-401, http-404, http-429, network-error, timeout) */
+  errorCode?: string;
+  /** True when embedding test exercised a non-empty queryInstruction prefix */
+  testedWithInstruction?: boolean;
 }
 
 export interface RecallStorePort {
@@ -338,6 +368,7 @@ export interface RecallRuntime {
     source: RecallBase,
     signal: AbortSignal,
     onProgress: (progress: RebuildProgress) => void,
+    options?: { force?: boolean },
   ) => Promise<IndexStats>;
   clearCache: (scope: 'old-models' | 'current-chat' | 'all', stableChatId?: string) => Promise<void>;
   inspectIndex: (source: RecallBase | null) => Promise<IndexStats>;
@@ -347,6 +378,8 @@ export interface RecallRuntime {
       endpoint?: string;
       model?: string;
       dimensions?: number | null;
+      batchSize?: number;
+      queryInstruction?: string;
       useProxy?: boolean;
       ephemeralApiKey?: string;
     },
@@ -366,6 +399,11 @@ export interface RecallUiPort {
   settings: RecallSettings;
   embeddingCredential: Ref<CredentialStatus>;
   rerankCredential: Ref<CredentialStatus>;
+  credentialBusy: Ref<boolean>;
+  credentialError: Ref<string | null>;
+  settingsSaveError: Ref<string | null>;
+  currentChatId: Ref<string | null>;
+  traceScope: Ref<'current-chat' | 'all'>;
   indexStats: Ref<IndexStats | null>;
   indexStatsLoading: Ref<boolean>;
   rebuildProgress: Ref<RebuildProgress>;
@@ -377,6 +415,7 @@ export interface RecallUiPort {
   macroEngineMode: Ref<'new' | 'legacy' | 'unknown'>;
 
   updateSettings: (patch: Partial<RecallSettings>) => Promise<void>;
+  retrySaveSettings: () => Promise<void>;
   saveCredential: (service: ModelServiceKind, apiKey: string) => Promise<void>;
   clearCredential: (service: ModelServiceKind) => Promise<void>;
   testModel: (
@@ -385,12 +424,14 @@ export interface RecallUiPort {
       endpoint?: string;
       model?: string;
       dimensions?: number | null;
+      batchSize?: number;
+      queryInstruction?: string;
       useProxy?: boolean;
       ephemeralApiKey?: string;
     },
   ) => Promise<ModelTestResult>;
   refreshIndexStats: () => Promise<void>;
-  startRebuild: () => Promise<void>;
+  startRebuild: (options?: { force?: boolean }) => Promise<void>;
   cancelRebuild: () => void;
   clearVectorCache: (scope: 'old-models' | 'current-chat' | 'all') => Promise<void>;
   runSandboxSearch: (input: {
@@ -398,13 +439,65 @@ export interface RecallUiPort {
     topK: number;
     excludeRecentLines: number;
     contextLines: number;
+    maxTotalHits?: number;
     rerankEnabled?: boolean;
     rerankThreshold?: number | null;
     filePath?: string;
   }) => Promise<RecallResult | null>;
   cancelSandboxSearch: () => void;
-  clearTraces: () => void;
+  setTraceScope: (scope: 'current-chat' | 'all') => void;
+  clearTraces: (scope?: 'current-chat' | 'all') => void;
   openConsole: () => Promise<void>;
 }
+
+export interface KnownEmbeddingModelProfile {
+  /** Lowercase substring or exact model identifier match */
+  match: string;
+  label: string;
+  allowedDimensions: readonly number[];
+  maxBatchSize: number;
+}
+
+export const KNOWN_EMBEDDING_MODEL_PROFILES: readonly KnownEmbeddingModelProfile[] = [
+  {
+    match: 'qwen3.7-text-embedding-flash',
+    label: 'qwen3.7-text-embedding-flash',
+    allowedDimensions: [256, 512, 768, 1024],
+    maxBatchSize: 20,
+  },
+  {
+    match: 'text-embedding-v4',
+    label: 'text-embedding-v4',
+    allowedDimensions: [64, 128, 256, 512, 768, 1024, 1536, 2048],
+    maxBatchSize: 10,
+  },
+  {
+    match: 'text-embedding-v3',
+    label: 'text-embedding-v3',
+    allowedDimensions: [64, 128, 256, 512, 768, 1024],
+    maxBatchSize: 10,
+  },
+] as const;
+
+export const RECALL_LIMITS = {
+  windowFrom: { min: 1, max: 500 },
+  windowTo: { min: 1, max: 500 },
+  pushUserMaxChars: { min: 50, max: 4000 },
+  pushTailLines: { min: 1, max: 50 },
+  pushTimeoutMs: { min: 500, max: 60000 },
+  pushMaxChars: { min: 100, max: 20000 },
+  pushTopK: { min: 1, max: 20 },
+  pullTopK: { min: 1, max: 10 },
+  sandboxTopK: { min: 1, max: 20 },
+  excludeRecentLines: { min: 0, max: 500 },
+  contextLines: { min: 0, max: 3 },
+  maxTotalHits: { min: 1, max: 50 },
+  pullMaxTotalChars: { min: 200, max: 40000 },
+  embeddingDimensions: { min: 1, max: 65536 },
+  embeddingBatchSize: { min: 1, max: 128 },
+  queryInstructionMaxCodePoints: 500,
+  queryTotalMaxCodePoints: 2400,
+  rerankThreshold: { min: 0, max: 1 },
+} as const;
 
 export const RECALL_UI_KEY: InjectionKey<RecallUiPort> = Symbol('tt-persist-reader-recall-ui');

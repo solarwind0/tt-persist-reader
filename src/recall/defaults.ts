@@ -1,4 +1,4 @@
-import type { RecallSettings } from './contracts';
+import { KNOWN_EMBEDDING_MODEL_PROFILES, RECALL_LIMITS as limits, type EmbeddingConfig, type RecallSettings } from './contracts';
 
 export const DEFAULT_RECALL_SETTINGS: RecallSettings = {
   schemaVersion: 1, enabled: false, pathMode: 'auto',
@@ -27,8 +27,28 @@ function object(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' ? value as Record<string, unknown> : {};
 }
 
-function clamp(value: number, min: number, max: number) {
-  return Math.max(min, Math.min(max, Math.trunc(value)));
+export function clampInteger(value: number, { min, max }: { min: number; max: number }, fallback = min) {
+  return Number.isFinite(value) ? Math.max(min, Math.min(max, Math.trunc(value))) : fallback;
+}
+
+export function matchKnownEmbeddingModel(model: string) {
+  const id = model.trim().toLowerCase();
+  return KNOWN_EMBEDDING_MODEL_PROFILES.find(profile => id.includes(profile.match));
+}
+
+export function getEffectiveEmbeddingBatchSize(config: Pick<EmbeddingConfig, 'model' | 'batchSize'>) {
+  const size = clampInteger(config.batchSize, limits.embeddingBatchSize, DEFAULT_RECALL_SETTINGS.embedding.batchSize);
+  return Math.min(size, matchKnownEmbeddingModel(config.model)?.maxBatchSize ?? size);
+}
+
+export function normalizeQueryInstruction(value: unknown) {
+  return typeof value === 'string'
+    ? Array.from(value.trim()).slice(0, limits.queryInstructionMaxCodePoints).join('').trimEnd() : '';
+}
+
+export function normalizeRerankThreshold(value: unknown) {
+  const { min, max } = limits.rerankThreshold;
+  return typeof value === 'number' && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : null;
 }
 
 // Only copy keys present in the schema, including for nested model settings.
@@ -53,23 +73,23 @@ export function normalizeRecallSettings(input: unknown): RecallSettings {
   const raw = object(input);
   const defaults = DEFAULT_RECALL_SETTINGS;
   const win = fields(defaults.window, raw.window);
-  win.from = clamp(win.from, 1, 500);
-  win.to = clamp(win.to, win.from, 500);
+  win.from = clampInteger(win.from, limits.windowFrom);
+  win.to = Math.max(win.from, clampInteger(win.to, limits.windowTo));
   const push = fields(defaults.push, raw.push);
   const mode = object(raw.push).queryMode;
   if (mode === 'tail' || mode === 'user') push.queryMode = mode;
-  push.userMaxChars = clamp(push.userMaxChars, 50, 4000);
-  push.tailLines = clamp(push.tailLines, 1, 50);
-  push.timeoutMs = clamp(push.timeoutMs, 500, 60000);
-  push.maxChars = clamp(push.maxChars, 100, 20000);
+  push.userMaxChars = clampInteger(push.userMaxChars, limits.pushUserMaxChars);
+  push.tailLines = clampInteger(push.tailLines, limits.pushTailLines);
+  push.timeoutMs = clampInteger(push.timeoutMs, limits.pushTimeoutMs);
+  push.maxChars = clampInteger(push.maxChars, limits.pushMaxChars);
   const pull = fields(defaults.pull, raw.pull);
-  pull.maxTotalHits = clamp(pull.maxTotalHits, 1, 50);
-  pull.maxTotalChars = clamp(pull.maxTotalChars, 200, 40000);
-  push.topK = clamp(push.topK, 1, 20);
-  pull.topK = clamp(pull.topK, 1, 10);
+  pull.maxTotalHits = clampInteger(pull.maxTotalHits, limits.maxTotalHits);
+  pull.maxTotalChars = clampInteger(pull.maxTotalChars, limits.pullMaxTotalChars);
+  push.topK = clampInteger(push.topK, limits.pushTopK);
+  pull.topK = clampInteger(pull.topK, limits.pullTopK);
   for (const search of [push, pull]) {
-    search.excludeRecentLines = clamp(search.excludeRecentLines, 0, 500);
-    search.contextLines = clamp(search.contextLines, 0, 3);
+    search.excludeRecentLines = clampInteger(search.excludeRecentLines, limits.excludeRecentLines);
+    search.contextLines = clampInteger(search.contextLines, limits.contextLines);
   }
   const embedding = fields(defaults.embedding, raw.embedding);
   const rerank = fields(defaults.rerank, raw.rerank);
@@ -78,15 +98,10 @@ export function normalizeRecallSettings(input: unknown): RecallSettings {
     config.model = label(values.model, config.model);
   }
   const rawEmbedding = object(raw.embedding);
-  embedding.dimensions = rawEmbedding.dimensions === null ? null : clamp(embedding.dimensions ?? 1024, 1, 65536);
-  embedding.batchSize = clamp(embedding.batchSize, 1, 128);
-  const rawQueryInstruction = typeof rawEmbedding.queryInstruction === 'string'
-    ? rawEmbedding.queryInstruction.trim()
-    : '';
-  embedding.queryInstruction = Array.from(rawQueryInstruction).slice(0, 500).join('').trim();
-  const threshold = object(raw.rerank).threshold;
-  rerank.threshold = typeof threshold === 'number' && Number.isFinite(threshold)
-    ? Math.min(1, Math.max(0, threshold)) : null;
+  embedding.dimensions = rawEmbedding.dimensions === null ? null : clampInteger(embedding.dimensions ?? 1024, limits.embeddingDimensions);
+  embedding.batchSize = clampInteger(embedding.batchSize, limits.embeddingBatchSize);
+  embedding.queryInstruction = normalizeQueryInstruction(rawEmbedding.queryInstruction);
+  rerank.threshold = normalizeRerankThreshold(object(raw.rerank).threshold);
   rerank.concurrency = rerank.concurrency === 3 ? 3 : 2;
   return {
     schemaVersion: 1, enabled: raw.enabled === true,

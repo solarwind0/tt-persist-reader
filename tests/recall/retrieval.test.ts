@@ -92,45 +92,52 @@ describe('fusion and selection', () => {
   it('merges chunks to full logical lines, truncates only first hit if alone over budget, and never slices neighbors', () => {
     const long = documentOf(['before', '🌲'.repeat(201), 'after']);
     const ranking = fuseRrf(long.entries.slice(1, 3).map(entry => ({ entry, score: 1 })), []);
-    for (const maxTotalChars of [1, 200, 201, 202, 205, 210, 214]) {
-      const hits = selectWithRoundRobin([ranking], long.logicalLines, { ...options, excludeRecentLines: 0, maxTotalChars });
-      expect(hits).toHaveLength(1);
-      expect(hits[0].text).toBe('🌲'.repeat(Math.min(201, maxTotalChars)));
-      const text = hits.flatMap(hit => [...hit.contextBefore, hit.text, ...hit.contextAfter]).join('\n');
-      expect([...text].length).toBeLessThanOrEqual(maxTotalChars);
+    const select = (maxTotalChars: number) => selectWithRoundRobin([ranking], long.logicalLines,
+      { ...options, excludeRecentLines: 0, maxTotalChars });
+    for (let limit = 0; limit <= 425; limit++) {
+      const hits = select(limit);
+      const text = renderChronologicalBlocks(hits, long.logicalLines);
+      expect(text.length).toBeLessThanOrEqual(limit);
+      expect(text).not.toMatch(/[\uD800-\uDFFF]/u);
+      if (limit <= 5) expect(hits).toEqual([]);
+      else if (limit < 407) expect(hits[0].text).toContain('…');
+      else expect(hits[0].text).toBe('🌲'.repeat(201));
     }
-    // 205 leaves 4 chars: neither 'before' (6+1=7) nor 'after' (5+1=6) fits -> never sliced into fragments!
-    const tight = selectWithRoundRobin([ranking], long.logicalLines, { ...options, excludeRecentLines: 0, maxTotalChars: 205 });
-    expect(tight[0].contextBefore).toEqual([]);
-    expect(tight[0].contextAfter).toEqual([]);
-    // 210 leaves 9 chars: 'before' (7) fits whole, remaining 2 < 'after' (6) -> 'after' skipped cleanly
-    const partialCtx = selectWithRoundRobin([ranking], long.logicalLines, { ...options, excludeRecentLines: 0, maxTotalChars: 210 });
-    expect(partialCtx[0].contextBefore).toEqual(['before']);
-    expect(partialCtx[0].contextAfter).toEqual([]);
-    // 214 leaves 13 chars: both 'before' (7) and 'after' (6) fit whole
-    const fullCtx = selectWithRoundRobin([ranking], long.logicalLines, { ...options, excludeRecentLines: 0, maxTotalChars: 214 });
-    expect(fullCtx[0].contextBefore).toEqual(['before']);
-    expect(fullCtx[0].contextAfter).toEqual(['after']);
+    expect(select(415)[0]).toMatchObject({ contextBefore: [], contextAfter: [] });
+    expect(select(417)[0]).toMatchObject({ contextBefore: ['before'], contextAfter: [] });
+    expect(select(423)[0]).toMatchObject({ contextBefore: ['before'], contextAfter: ['after'] });
   });
 
-  it('never slices subsequent hits mid-sentence and skips oversized hits cleanly', () => {
-    const sample = documentOf([
-      'First complete hit line.', // 24 chars
-      'Second hit line is way too long to fit inside the remaining character budget cleanly.', // 85 chars
-      'Short third hit.', // 16 chars
-    ]);
+  it('charges separate headers and a blank line and skips oversized subsequent hits', () => {
+    const sample = documentOf(['First complete hit line.', 'x'.repeat(85), 'Short third hit.']);
     const ranking = fuseRrf(sample.entries.map(entry => ({ entry, score: 1 })), []);
-    // Budget 45: first hit (24) fits, second (85+1=86) skipped whole, third (16+1=17 <= 21) admitted whole!
-    const hits = selectWithRoundRobin([ranking], sample.logicalLines, {
-      topK: 2, contextLines: 0, excludeRecentLines: 0, maxTotalHits: 3, maxTotalChars: 45,
-    });
-    expect(hits.map(hit => hit.text)).toEqual(['First complete hit line.', 'Short third hit.']);
+    const select = (maxTotalChars: number) => selectWithRoundRobin([ranking], sample.logicalLines,
+      { ...options, contextLines: 0, excludeRecentLines: 0, maxTotalChars });
+    expect(select(52).map(hit => hit.text)).toEqual(['First complete hit line.', 'Short third hit.']);
+    expect(renderChronologicalBlocks(select(52), sample.logicalLines)).toHaveLength(52);
+    expect(select(51).map(hit => hit.text)).toEqual(['First complete hit line.']);
+  });
 
-    // Budget 30: first hit (24) fits, remaining 6 fits neither second nor third -> only first hit returned intact
-    const single = selectWithRoundRobin([ranking], sample.logicalLines, {
-      topK: 3, contextLines: 0, excludeRecentLines: 0, maxTotalHits: 3, maxTotalChars: 30,
-    });
-    expect(single.map(hit => hit.text)).toEqual(['First complete hit line.']);
+  it('credits the saved header when a neighbour joins two blocks at the exact limit', () => {
+    const sample = documentOf([...Array(44).fill(''), 'a', 'b', 'c']);
+    const ranking = fuseRrf([sample.entries[0], sample.entries[2]].map(entry => ({ entry, score: 1 })), []);
+    const separate = '[L45]\na\n\n[L47]\nc';
+    const select = (contextLines: number, maxTotalChars = separate.length) => renderChronologicalBlocks(
+      selectWithRoundRobin([ranking], sample.logicalLines, { ...options, excludeRecentLines: 0, contextLines, maxTotalChars }),
+      sample.logicalLines);
+    expect(select(0)).toBe(separate);
+    expect(select(0, separate.length - 1)).toBe('[L45]\na');
+    expect(select(1)).toBe('[L45-L47]\na\nb\nc');
+  });
+
+  it('retains the best fused chunk per line before truncation and centers the crop on it', () => {
+    const sample = documentOf(['🌲'.repeat(9000) + 'match'.repeat(40) + 'x'.repeat(400), 'other']);
+    const ranked = sample.entries.map(entry => ({ entry, score: 1 }));
+    const fused = fuseRrf(ranked, [ranked[45]], 0, 1);
+    expect(fused.map(item => item.entry.ordinal)).toEqual([1, 2]);
+    expect(fused[0].entry).toMatchObject({ charStart: 18000, charEnd: 18200, text: 'match'.repeat(40) });
+    const hits = selectWithRoundRobin([fused], sample.logicalLines, { ...options, excludeRecentLines: 0, maxTotalChars: 27 });
+    expect(renderChronologicalBlocks(hits, sample.logicalLines)).toBe('[L1]\n…matchmatchmatchmatch…');
   });
 
   it('stops directional neighbor expansion when a closer neighbor exceeds budget so no gaps leak into context', () => {

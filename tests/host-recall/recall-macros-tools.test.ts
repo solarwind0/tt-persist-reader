@@ -321,14 +321,22 @@ describe('recall-tools: registration idempotency, schema validation, context, ab
     expect(sessionRes.reasons).toContain('unsupported_context');
     expect(search).not.toHaveBeenCalled();
 
-    // Valid chat call returns clean structured JSON
+    // Valid chat call returns clean structured JSON with lean hit metadata (N04: no duplicate text/context)
     const okRes = (await exec(
       { queries: ['lantern'], topK: 4 },
       { runId: 'run-live', invocationId: 'inv-2', target: { kind: 'chat', stableChatId: 'chat-1' } },
-    )) as { ok: boolean; filePath: string; hits: unknown[]; renderedText: string };
+    )) as {
+      ok: boolean;
+      filePath: string;
+      hits: Array<Record<string, unknown>>;
+      renderedText: string;
+    };
     expect(okRes.ok).toBe(true);
     expect(okRes.filePath).toBe('persist/summaries.md');
-    expect(okRes.hits).toHaveLength(1);
+    expect(okRes.hits).toEqual([{ lineNo: 5, ordinal: 4, matchedQueries: [0] }]);
+    expect('text' in okRes.hits[0]).toBe(false);
+    expect('contextBefore' in okRes.hits[0]).toBe(false);
+    expect('contextAfter' in okRes.hits[0]).toBe(false);
     expect(okRes.renderedText).toBe('[L5] Matched memory line');
     expect(search).toHaveBeenCalledTimes(1);
     const passedExec = search.mock.calls[0]?.[1];
@@ -338,6 +346,78 @@ describe('recall-tools: registration idempotency, schema validation, context, ab
       runId: 'run-live',
       invocationId: 'inv-2',
     });
+
+    // N04: excludeRecentLines upper bound (<= 500) enforced in schema and validation
+    expect(SEARCH_SUMMARIES_INPUT_SCHEMA.properties.excludeRecentLines.maximum).toBe(500);
+    expect(validateSearchSummariesArgs({ queries: ['ok'], excludeRecentLines: 500 }).ok).toBe(true);
+    expect(validateSearchSummariesArgs({ queries: ['ok'], excludeRecentLines: 501 }).ok).toBe(false);
+  });
+
+  it('preserves partial:true and events-truncated / events-read-failed reasons in tool output (P1-12)', async () => {
+    const tools = createMockToolsApi();
+    const { runtime } = createMockRuntime(undefined, async () => ({
+      hits: [],
+      partial: true,
+      reasons: ['events-truncated'],
+      traceId: 'trace-trunc',
+      trace: {
+        id: 'trace-trunc',
+        at: Date.now(),
+        kind: 'pull' as const,
+        status: 'partial' as const,
+        stableChatId: 'chat-1',
+        filePath: '',
+        queries: ['lantern'],
+        timings: { readMs: 1, embeddingMs: 0, bm25Ms: 0, rerankMs: 0, totalMs: 1 },
+        cacheHits: 0,
+        embeddedCount: 0,
+        hits: [],
+        reasons: ['events-truncated'],
+      },
+      renderedText: '',
+    }));
+
+    await registerRecallTools({ toolsApi: tools.api, runtime });
+    const exec = tools.getExec()!;
+    const res = (await exec(
+      { queries: ['lantern'] },
+      { runId: 'run-trunc', target: { kind: 'chat', stableChatId: 'chat-1' } },
+    )) as { ok: boolean; partial: boolean; reasons: string[]; filePath: string | null };
+
+    expect(res.ok).toBe(true);
+    expect(res.partial).toBe(true);
+    expect(res.reasons).toContain('events-truncated');
+    expect(res.filePath).toBeNull();
+  });
+
+  it('reports truthful registered:false when macro env provider fails or tool setEnabled fails (N13)', async () => {
+    const brokenMacroCtx: SillyTavernContext = {
+      powerUserSettings: { experimental_macro_engine: true },
+      macros: {
+        envBuilder: {
+          registerProvider: vi.fn(() => {
+            throw new Error('provider denied');
+          }),
+        },
+        register: vi.fn(),
+      },
+    };
+    const macroRes = registerRecallMacros({
+      recordWindowExpansion: vi.fn(),
+      getContext: () => brokenMacroCtx,
+    });
+    expect(macroRes.registered).toBe(false);
+
+    const tools = createMockToolsApi();
+    const { runtime: rtDisabled } = createMockRuntime({ enabled: false });
+    const { runtime: rtEnabled } = createMockRuntime({ enabled: true });
+    expect((await registerRecallTools({ toolsApi: tools.api, runtime: rtDisabled })).registered).toBe(true);
+
+    tools.api.setEnabled = vi.fn(async () => {
+      throw new Error('enable failed');
+    });
+    const failedRes = await registerRecallTools({ toolsApi: tools.api, runtime: rtEnabled });
+    expect(failedRes.registered).toBe(false);
   });
 
   it('aborts on context.signal or internal deadline and NEVER leaks raw errors or secrets', async () => {

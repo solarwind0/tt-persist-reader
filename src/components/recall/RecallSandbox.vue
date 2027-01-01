@@ -1,9 +1,21 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useI18n } from '../../i18n';
-import type { RecallUiPort } from '../../recall/contracts';
+import { RECALL_LIMITS, type RecallUiPort } from '../../recall/contracts';
 import Icon from '../Icon.vue';
 import RecallHitCard from './RecallHitCard.vue';
+import { formatRecallReason } from './reason-labels';
+
+interface ExecutedSandboxSnapshot {
+  traceId?: string;
+  topK: number;
+  excludeRecentLines: number;
+  contextLines: number;
+  maxTotalHits: number;
+  rerankEnabled: boolean;
+  rerankThreshold: number | null;
+  filePath?: string;
+}
 
 const props = defineProps<{
   recallUi: RecallUiPort;
@@ -11,30 +23,156 @@ const props = defineProps<{
 
 const { t } = useI18n();
 
+const topKInputRef = ref<HTMLInputElement | null>(null);
+const excludeInputRef = ref<HTMLInputElement | null>(null);
+const contextInputRef = ref<HTMLInputElement | null>(null);
+const thresholdInputRef = ref<HTMLInputElement | null>(null);
+
 const queriesRaw = ref('');
-const topK = ref<number>(props.recallUi.settings.pull.topK);
-const excludeRecentLines = ref<number>(props.recallUi.settings.pull.excludeRecentLines);
-const contextLines = ref<number>(props.recallUi.settings.pull.contextLines);
+const topK = ref<number | string>(
+  clampInt(
+    props.recallUi.settings.pull.topK,
+    RECALL_LIMITS.sandboxTopK.min,
+    RECALL_LIMITS.sandboxTopK.max,
+    5,
+  ),
+);
+const excludeRecentLines = ref<number | string>(
+  clampInt(
+    props.recallUi.settings.pull.excludeRecentLines,
+    RECALL_LIMITS.excludeRecentLines.min,
+    RECALL_LIMITS.excludeRecentLines.max,
+    0,
+  ),
+);
+const contextLines = ref<number | string>(
+  clampInt(
+    props.recallUi.settings.pull.contextLines,
+    RECALL_LIMITS.contextLines.min,
+    RECALL_LIMITS.contextLines.max,
+    0,
+  ),
+);
 const filePathOverride = ref<string>('');
 const rerankEnabled = ref<boolean>(props.recallUi.settings.rerank.enabled);
 const rerankThreshold = ref<string | number>(
   props.recallUi.settings.rerank.threshold === null
     ? ''
-    : String(props.recallUi.settings.rerank.threshold),
+    : String(
+        clampFloat(
+          props.recallUi.settings.rerank.threshold,
+          RECALL_LIMITS.rerankThreshold.min,
+          RECALL_LIMITS.rerankThreshold.max,
+        ),
+      ),
 );
 
 const validationError = ref<string | null>(null);
 const copiedOutput = ref(false);
+const capturedRunSnapshot = ref<ExecutedSandboxSnapshot | null>(null);
 
-const parsedQueries = computed(() =>
+function clampInt(
+  raw: string | number | null | undefined,
+  min: number,
+  max: number,
+  fallback: number,
+): number {
+  if (raw === null || raw === undefined) return fallback;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return fallback;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(num)));
+}
+
+function clampFloat(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, val));
+}
+
+function parseClampedThreshold(raw: string | number | null | undefined): number | null {
+  if (raw === null || raw === undefined) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num)) return null;
+  return clampFloat(num, RECALL_LIMITS.rerankThreshold.min, RECALL_LIMITS.rerankThreshold.max);
+}
+
+const SANDBOX_MAX_QUERIES = 6;
+
+const allNonEmptyQueries = computed(() =>
   queriesRaw.value
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .filter((line) => line.length > 0)
-    .slice(0, 6),
+    .filter((line) => line.length > 0),
 );
 
+const parsedQueries = computed(() => allNonEmptyQueries.value.slice(0, SANDBOX_MAX_QUERIES));
+const droppedQueryCount = computed(() =>
+  Math.max(0, allNonEmptyQueries.value.length - SANDBOX_MAX_QUERIES),
+);
+
+const effectiveTopK = computed(() =>
+  clampInt(
+    topK.value,
+    RECALL_LIMITS.sandboxTopK.min,
+    RECALL_LIMITS.sandboxTopK.max,
+    props.recallUi.settings.pull.topK,
+  ),
+);
+
+const effectiveMaxTotalHits = computed(() => {
+  const pullMax = clampInt(
+    props.recallUi.settings.pull.maxTotalHits,
+    RECALL_LIMITS.maxTotalHits.min,
+    RECALL_LIMITS.maxTotalHits.max,
+    12,
+  );
+  return Math.max(
+    RECALL_LIMITS.maxTotalHits.min,
+    Math.min(RECALL_LIMITS.maxTotalHits.max, Math.max(pullMax, effectiveTopK.value)),
+  );
+});
+
 const result = computed(() => props.recallUi.sandboxResult.value);
+
+watch(result, (next) => {
+  if (!next) {
+    capturedRunSnapshot.value = null;
+  }
+});
+
+const displayedAppliedParams = computed<ExecutedSandboxSnapshot | null>(() => {
+  const res = result.value;
+  if (!res) return null;
+  if (res.appliedParams) {
+    return {
+      traceId: res.traceId,
+      topK: res.appliedParams.topK,
+      excludeRecentLines: res.appliedParams.excludeRecentLines,
+      contextLines: res.appliedParams.contextLines,
+      maxTotalHits: res.appliedParams.maxTotalHits,
+      rerankEnabled: res.appliedParams.rerankEnabled,
+      rerankThreshold: res.appliedParams.rerankThreshold,
+      filePath: res.appliedParams.filePath,
+    };
+  }
+  const snap = capturedRunSnapshot.value;
+  if (snap && (!snap.traceId || snap.traceId === res.traceId)) {
+    return snap;
+  }
+  return null;
+});
+
+const appliedRerankLabel = computed(() => {
+  const ap = displayedAppliedParams.value;
+  if (!ap) return '';
+  if (!ap.rerankEnabled) return t('recall.sandboxAppliedRerankOff');
+  if (ap.rerankThreshold !== null) {
+    return t('recall.sandboxAppliedRerankOnThreshold', { threshold: ap.rerankThreshold });
+  }
+  return t('recall.sandboxAppliedRerankOn');
+});
 
 const timingSegments = computed(() => {
   const tm = result.value?.trace.timings;
@@ -59,12 +197,127 @@ const timingSegments = computed(() => {
   ];
 });
 
-function parseThreshold(raw: string | number | null | undefined): number | null {
-  if (raw === null || raw === undefined) return null;
-  const trimmed = String(raw).trim();
-  if (!trimmed) return null;
-  const num = Number(trimmed);
-  return Number.isFinite(num) ? num : null;
+function onTopKChange(e: Event) {
+  const input = e.target as HTMLInputElement;
+  const fallback = clampInt(
+    props.recallUi.settings.pull.topK,
+    RECALL_LIMITS.sandboxTopK.min,
+    RECALL_LIMITS.sandboxTopK.max,
+    5,
+  );
+  const clamped = clampInt(
+    input.value,
+    RECALL_LIMITS.sandboxTopK.min,
+    RECALL_LIMITS.sandboxTopK.max,
+    fallback,
+  );
+  topK.value = clamped;
+  input.value = String(clamped);
+}
+
+function onExcludeRecentChange(e: Event) {
+  const input = e.target as HTMLInputElement;
+  const fallback = clampInt(
+    props.recallUi.settings.pull.excludeRecentLines,
+    RECALL_LIMITS.excludeRecentLines.min,
+    RECALL_LIMITS.excludeRecentLines.max,
+    0,
+  );
+  const clamped = clampInt(
+    input.value,
+    RECALL_LIMITS.excludeRecentLines.min,
+    RECALL_LIMITS.excludeRecentLines.max,
+    fallback,
+  );
+  excludeRecentLines.value = clamped;
+  input.value = String(clamped);
+}
+
+function onContextLinesChange(e: Event) {
+  const input = e.target as HTMLInputElement;
+  const fallback = clampInt(
+    props.recallUi.settings.pull.contextLines,
+    RECALL_LIMITS.contextLines.min,
+    RECALL_LIMITS.contextLines.max,
+    0,
+  );
+  const clamped = clampInt(
+    input.value,
+    RECALL_LIMITS.contextLines.min,
+    RECALL_LIMITS.contextLines.max,
+    fallback,
+  );
+  contextLines.value = clamped;
+  input.value = String(clamped);
+}
+
+function onThresholdChange(e: Event) {
+  const input = e.target as HTMLInputElement;
+  const clamped = parseClampedThreshold(input.value);
+  const nextStr = clamped === null ? '' : String(clamped);
+  rerankThreshold.value = nextStr;
+  input.value = nextStr;
+}
+
+function normalizeAllInputs(): {
+  safeTopK: number;
+  safeExclude: number;
+  safeCtx: number;
+  safeThreshold: number | null;
+  trimmedPath: string;
+} {
+  const safeTopK = clampInt(
+    topKInputRef.value ? topKInputRef.value.value : topK.value,
+    RECALL_LIMITS.sandboxTopK.min,
+    RECALL_LIMITS.sandboxTopK.max,
+    clampInt(
+      props.recallUi.settings.pull.topK,
+      RECALL_LIMITS.sandboxTopK.min,
+      RECALL_LIMITS.sandboxTopK.max,
+      5,
+    ),
+  );
+  topK.value = safeTopK;
+  if (topKInputRef.value) topKInputRef.value.value = String(safeTopK);
+
+  const safeExclude = clampInt(
+    excludeInputRef.value ? excludeInputRef.value.value : excludeRecentLines.value,
+    RECALL_LIMITS.excludeRecentLines.min,
+    RECALL_LIMITS.excludeRecentLines.max,
+    clampInt(
+      props.recallUi.settings.pull.excludeRecentLines,
+      RECALL_LIMITS.excludeRecentLines.min,
+      RECALL_LIMITS.excludeRecentLines.max,
+      0,
+    ),
+  );
+  excludeRecentLines.value = safeExclude;
+  if (excludeInputRef.value) excludeInputRef.value.value = String(safeExclude);
+
+  const safeCtx = clampInt(
+    contextInputRef.value ? contextInputRef.value.value : contextLines.value,
+    RECALL_LIMITS.contextLines.min,
+    RECALL_LIMITS.contextLines.max,
+    clampInt(
+      props.recallUi.settings.pull.contextLines,
+      RECALL_LIMITS.contextLines.min,
+      RECALL_LIMITS.contextLines.max,
+      0,
+    ),
+  );
+  contextLines.value = safeCtx;
+  if (contextInputRef.value) contextInputRef.value.value = String(safeCtx);
+
+  const safeThreshold = parseClampedThreshold(
+    thresholdInputRef.value ? thresholdInputRef.value.value : rerankThreshold.value,
+  );
+  const nextThresholdStr = safeThreshold === null ? '' : String(safeThreshold);
+  rerankThreshold.value = nextThresholdStr;
+  if (thresholdInputRef.value) thresholdInputRef.value.value = nextThresholdStr;
+
+  const trimmedPath = filePathOverride.value.trim();
+
+  return { safeTopK, safeExclude, safeCtx, safeThreshold, trimmedPath };
 }
 
 async function onRunSearch() {
@@ -77,24 +330,42 @@ async function onRunSearch() {
   validationError.value = null;
   copiedOutput.value = false;
 
-  const safeTopK = Number.isFinite(topK.value) ? Math.max(1, Math.min(20, Math.floor(topK.value))) : 5;
-  const safeExclude = Number.isFinite(excludeRecentLines.value)
-    ? Math.max(0, Math.floor(excludeRecentLines.value))
-    : 0;
-  const safeCtx = Number.isFinite(contextLines.value)
-    ? Math.max(0, Math.min(3, Math.floor(contextLines.value)))
-    : 0;
-  const trimmedPath = filePathOverride.value.trim();
+  const { safeTopK, safeExclude, safeCtx, safeThreshold, trimmedPath } = normalizeAllInputs();
+  const snapshotMaxHits = Math.max(
+    RECALL_LIMITS.maxTotalHits.min,
+    Math.min(
+      RECALL_LIMITS.maxTotalHits.max,
+      Math.max(props.recallUi.settings.pull.maxTotalHits, safeTopK),
+    ),
+  );
 
-  await props.recallUi.runSandboxSearch({
+  const pendingSnapshot: ExecutedSandboxSnapshot = {
+    topK: safeTopK,
+    excludeRecentLines: safeExclude,
+    contextLines: safeCtx,
+    maxTotalHits: snapshotMaxHits,
+    rerankEnabled: rerankEnabled.value,
+    rerankThreshold: safeThreshold,
+    ...(trimmedPath ? { filePath: trimmedPath } : {}),
+  };
+
+  const res = await props.recallUi.runSandboxSearch({
     queries,
     topK: safeTopK,
     excludeRecentLines: safeExclude,
     contextLines: safeCtx,
     rerankEnabled: rerankEnabled.value,
-    rerankThreshold: parseThreshold(rerankThreshold.value),
+    rerankThreshold: safeThreshold,
     ...(trimmedPath ? { filePath: trimmedPath } : {}),
   });
+
+  const activeRes = res ?? props.recallUi.sandboxResult.value;
+  if (activeRes) {
+    capturedRunSnapshot.value = {
+      ...pendingSnapshot,
+      traceId: activeRes.traceId,
+    };
+  }
 }
 
 async function onCopyOutput() {
@@ -121,8 +392,11 @@ async function onCopyOutput() {
             <Icon name="search" :size="15" class="ttpr-recall-card-icon" />
             <h3 class="ttpr-recall-card-title">{{ t('recall.sandboxTitle') }}</h3>
           </div>
-          <span class="ttpr-pill ttpr-mono">
-            {{ t('recall.sandboxQueryCount', { n: parsedQueries.length }) }}
+          <span
+            class="ttpr-pill ttpr-mono ttpr-sandbox-query-count"
+            :class="{ 'is-over': droppedQueryCount > 0 }"
+          >
+            {{ t('recall.sandboxQueryCount', { n: allNonEmptyQueries.length }) }}
           </span>
         </div>
 
@@ -137,52 +411,76 @@ async function onCopyOutput() {
             :placeholder="t('recall.sandboxQueriesPlaceholder')"
             @keydown.ctrl.enter.prevent="onRunSearch"
           />
+          <span
+            v-if="droppedQueryCount > 0"
+            class="ttpr-recall-guardrail-warn ttpr-sandbox-query-limit-warn"
+            role="alert"
+          >
+            <Icon name="alert" :size="12" />
+            <span>
+              {{
+                t('recall.sandboxQueryLimitWarn', {
+                  total: allNonEmptyQueries.length,
+                  max: SANDBOX_MAX_QUERIES,
+                  dropped: droppedQueryCount,
+                })
+              }}
+            </span>
+          </span>
         </label>
 
         <div class="ttpr-recall-num-grid ttpr-recall-sandbox-overrides">
           <label class="ttpr-recall-field">
             <span class="ttpr-recall-field-label">{{ t('recall.sandboxTopK') }}</span>
             <input
+              ref="topKInputRef"
               v-model.number="topK"
               type="number"
-              min="1"
-              max="20"
+              :min="RECALL_LIMITS.sandboxTopK.min"
+              :max="RECALL_LIMITS.sandboxTopK.max"
               class="ttpr-input ttpr-mono ttpr-sandbox-topk"
+              @change="onTopKChange"
             />
           </label>
 
           <label class="ttpr-recall-field">
             <span class="ttpr-recall-field-label">{{ t('recall.sandboxExcludeRecent') }}</span>
             <input
+              ref="excludeInputRef"
               v-model.number="excludeRecentLines"
               type="number"
-              min="0"
-              max="500"
+              :min="RECALL_LIMITS.excludeRecentLines.min"
+              :max="RECALL_LIMITS.excludeRecentLines.max"
               class="ttpr-input ttpr-mono ttpr-sandbox-exclude"
+              @change="onExcludeRecentChange"
             />
           </label>
 
           <label class="ttpr-recall-field">
             <span class="ttpr-recall-field-label">{{ t('recall.sandboxContextLines') }}</span>
             <input
+              ref="contextInputRef"
               v-model.number="contextLines"
               type="number"
-              min="0"
-              max="3"
+              :min="RECALL_LIMITS.contextLines.min"
+              :max="RECALL_LIMITS.contextLines.max"
               class="ttpr-input ttpr-mono ttpr-sandbox-context"
+              @change="onContextLinesChange"
             />
           </label>
 
           <label class="ttpr-recall-field">
             <span class="ttpr-recall-field-label">{{ t('recall.sandboxRerankThreshold') }}</span>
             <input
+              ref="thresholdInputRef"
               v-model="rerankThreshold"
               type="number"
               step="0.05"
-              min="0"
-              max="1"
+              :min="RECALL_LIMITS.rerankThreshold.min"
+              :max="RECALL_LIMITS.rerankThreshold.max"
               class="ttpr-input ttpr-mono ttpr-sandbox-threshold"
               :placeholder="t('recall.thresholdPlaceholder')"
+              @change="onThresholdChange"
             />
           </label>
 
@@ -191,7 +489,7 @@ async function onCopyOutput() {
             <input
               v-model="filePathOverride"
               type="text"
-              class="ttpr-input ttpr-mono"
+              class="ttpr-input ttpr-mono ttpr-sandbox-filepath"
               :placeholder="t('recall.sandboxFilePathPlaceholder')"
               autocomplete="off"
               spellcheck="false"
@@ -207,6 +505,19 @@ async function onCopyOutput() {
           />
           <span>{{ t('recall.sandboxRerankToggle') }}</span>
         </label>
+
+        <div class="ttpr-recall-field-hint ttpr-sandbox-max-hits-hint">
+          <Icon name="info" :size="12" />
+          <span>
+            {{
+              t('recall.sandboxMaxTotalHitsHint', {
+                maxHits: effectiveMaxTotalHits,
+                pullMaxHits: recallUi.settings.pull.maxTotalHits,
+                limitMax: RECALL_LIMITS.maxTotalHits.max,
+              })
+            }}
+          </span>
+        </div>
 
         <div v-if="validationError" class="ttpr-error-text" role="alert">
           {{ validationError }}
@@ -246,6 +557,33 @@ async function onCopyOutput() {
       <!-- Sandbox Result -->
       <template v-if="result">
         <section class="ttpr-recall-card">
+          <div
+            v-if="displayedAppliedParams"
+            class="ttpr-sandbox-applied-params"
+          >
+            <span class="ttpr-sandbox-applied-title">{{ t('recall.sandboxAppliedTitle') }}</span>
+            <div class="ttpr-sandbox-applied-pills ttpr-mono">
+              <span class="ttpr-pill">
+                {{ t('recall.sandboxAppliedTopK', { n: displayedAppliedParams.topK }) }}
+              </span>
+              <span class="ttpr-pill">
+                {{ t('recall.sandboxAppliedExclude', { n: displayedAppliedParams.excludeRecentLines }) }}
+              </span>
+              <span class="ttpr-pill">
+                {{ t('recall.sandboxAppliedContext', { n: displayedAppliedParams.contextLines }) }}
+              </span>
+              <span class="ttpr-pill ttpr-pill-accent">
+                {{ t('recall.sandboxAppliedMaxHits', { n: displayedAppliedParams.maxTotalHits }) }}
+              </span>
+              <span class="ttpr-pill">
+                {{ appliedRerankLabel }}
+              </span>
+              <span v-if="displayedAppliedParams.filePath" class="ttpr-pill">
+                {{ t('recall.sandboxAppliedFilePath', { path: displayedAppliedParams.filePath }) }}
+              </span>
+            </div>
+          </div>
+
           <div class="ttpr-recall-block-title-row">
             <span class="ttpr-recall-block-title">{{ t('recall.traceTimings') }}</span>
             <span class="ttpr-recall-cache-stat ttpr-mono">
@@ -281,7 +619,7 @@ async function onCopyOutput() {
           <ul v-if="result.reasons.length > 0" class="ttpr-recall-reason-list">
             <li v-for="(reason, idx) in result.reasons" :key="idx" class="ttpr-recall-reason-item">
               <Icon name="alert" :size="13" />
-              <span>{{ reason }}</span>
+              <span>{{ formatRecallReason(reason, t) }}</span>
             </li>
           </ul>
         </section>
@@ -299,7 +637,7 @@ async function onCopyOutput() {
           <div v-else class="ttpr-recall-hit-list">
             <RecallHitCard
               v-for="hit in result.hits"
-              :key="`${hit.lineNo}-${hit.ordinal}`"
+              :key="`${result.traceId}-${hit.lineNo}-${hit.ordinal}`"
               :hit="hit"
             />
           </div>
@@ -318,6 +656,9 @@ async function onCopyOutput() {
               <Icon :name="copiedOutput ? 'check' : 'copy'" :size="12" />
               <span>{{ copiedOutput ? t('reader.copied') : t('recall.sandboxCopyOutput') }}</span>
             </button>
+          </div>
+          <div class="ttpr-recall-field-hint ttpr-sandbox-rendered-hint">
+            {{ t('recall.sandboxRenderedHint') }}
           </div>
 
           <pre class="ttpr-recall-preview-pre ttpr-mono">{{ result.renderedText }}</pre>

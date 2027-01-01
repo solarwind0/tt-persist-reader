@@ -2516,6 +2516,21 @@
   opacity: 0.6;
 }
 
+#tt-persist-reader-settings-root .ttpr-recall-panel-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  color: #d96b6b;
+  margin-top: 4px;
+}
+
+#tt-persist-reader-settings-root .ttpr-recall-panel-retry-btn {
+  padding: 2px 8px;
+  font-size: 0.85em;
+}
+
 /* ==========================================================================
    Memory Recall & Debug Console (v0.3.0)
    Built exclusively on the 5-theme CSS custom properties above.
@@ -2790,6 +2805,41 @@
   flex-wrap: wrap;
 }
 
+#tt-persist-reader-root .ttpr-recall-label-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+#tt-persist-reader-root .ttpr-recall-char-count {
+  font-size: 11px;
+  color: var(--ttpr-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+#tt-persist-reader-root .ttpr-recall-char-count.is-over {
+  color: var(--ttpr-del);
+  font-weight: 600;
+}
+
+#tt-persist-reader-root .ttpr-recall-guardrail-warn {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 5px 8px;
+  border-radius: var(--ttpr-radius-sm);
+  background: var(--ttpr-mod-bg);
+  border: 1px solid color-mix(in srgb, var(--ttpr-mod) 35%, transparent);
+  color: var(--ttpr-mod);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+#tt-persist-reader-root .ttpr-recall-guardrail-warn .ttpr-svg-icon {
+  margin-top: 1px;
+}
+
 #tt-persist-reader-root .ttpr-recall-preset-btn {
   padding: 2px 8px;
   font-size: 11px;
@@ -2838,6 +2888,61 @@
 #tt-persist-reader-root .ttpr-recall-cred-pill.is-unconfigured {
   background: var(--ttpr-pill-track);
   color: var(--ttpr-text-muted);
+}
+
+#tt-persist-reader-root .ttpr-recall-cred-pill.is-error {
+  background: var(--ttpr-del-bg);
+  color: var(--ttpr-del);
+  border: 1px solid color-mix(in srgb, var(--ttpr-del) 35%, transparent);
+}
+
+#tt-persist-reader-root .ttpr-recall-cred-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 9px;
+  border-radius: var(--ttpr-radius-sm);
+  background: var(--ttpr-del-bg);
+  border: 1px solid color-mix(in srgb, var(--ttpr-del) 35%, transparent);
+  color: var(--ttpr-del);
+  font-size: 11.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+#tt-persist-reader-root .ttpr-recall-cred-error .ttpr-svg-icon {
+  margin-top: 1px;
+}
+
+#tt-persist-reader-root .ttpr-recall-cred-busy-hint {
+  color: var(--ttpr-accent);
+}
+
+#tt-persist-reader-root .ttpr-recall-cred-storage-btn:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+#tt-persist-reader-root .ttpr-recall-banner-msg {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+#tt-persist-reader-root .ttpr-recall-save-error-banner,
+#tt-persist-reader-root .ttpr-recall-cred-error-banner {
+  flex-shrink: 0;
+}
+
+#tt-persist-reader-root .ttpr-recall-test-error-code {
+  background: color-mix(in srgb, var(--ttpr-del) 18%, transparent);
+  color: var(--ttpr-del);
+  border: 1px solid color-mix(in srgb, var(--ttpr-del) 35%, transparent);
+}
+
+#tt-persist-reader-root .ttpr-recall-test-instruction-badge {
+  font-weight: 500;
 }
 
 #tt-persist-reader-root .ttpr-recall-key-box {
@@ -3155,6 +3260,18 @@
   flex-shrink: 0;
 }
 
+#tt-persist-reader-root .ttpr-recall-trace-scope-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+#tt-persist-reader-root .ttpr-recall-trace-scope-group {
+  flex: 1 1 auto;
+}
+
 #tt-persist-reader-root .ttpr-recall-filter-chips {
   display: flex;
   align-items: center;
@@ -3163,7 +3280,7 @@
 }
 
 #tt-persist-reader-root .ttpr-recall-clear-traces-btn {
-  align-self: flex-start;
+  flex-shrink: 0;
 }
 
 #tt-persist-reader-root .ttpr-recall-trace-scroll {
@@ -3622,6 +3739,45 @@
   resize: vertical;
   min-height: 82px;
   line-height: 1.55;
+}
+
+#tt-persist-reader-root .ttpr-sandbox-query-count.is-over {
+  background: var(--ttpr-mod-bg);
+  color: var(--ttpr-mod);
+  border: 1px solid color-mix(in srgb, var(--ttpr-mod) 35%, transparent);
+}
+
+#tt-persist-reader-root .ttpr-sandbox-max-hits-hint {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 5px;
+}
+
+#tt-persist-reader-root .ttpr-sandbox-max-hits-hint .ttpr-svg-icon {
+  margin-top: 2px;
+}
+
+#tt-persist-reader-root .ttpr-sandbox-applied-params {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--ttpr-rail-files);
+  border: 1px solid var(--ttpr-border-subtle);
+}
+
+#tt-persist-reader-root .ttpr-sandbox-applied-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ttpr-text-secondary);
+}
+
+#tt-persist-reader-root .ttpr-sandbox-applied-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 #tt-persist-reader-root .ttpr-recall-preview-pre {

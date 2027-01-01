@@ -105,14 +105,34 @@ interface ReplayStep {
   mismatch: boolean;
 }
 
-async function readStep(version: SwipeVersion, deps: ManifestDiscoveryDeps, issues: Set<ManifestIssue>): Promise<ReplayStep> {
+function createAbortError(message = 'Operation aborted'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+}
+
+async function readStep(
+  version: SwipeVersion,
+  deps: ManifestDiscoveryDeps,
+  issues: Set<ManifestIssue>,
+  signal?: AbortSignal,
+): Promise<ReplayStep> {
+  throwIfAborted(signal);
   const events: AgentRunEvent[] = [];
   const { runId, stateId } = version;
   try {
     if (deps.readRunEvents) {
       let beforeSeq = Number.MAX_SAFE_INTEGER;
       for (let page = 0; page < 4; page++) {
+        throwIfAborted(signal);
         const batch = await deps.readRunEvents({ runId, beforeSeq, limit: 500 });
+        throwIfAborted(signal);
         events.push(...batch.events);
         if (findPersistCommit(batch.events, stateId).target || batch.events.length < 500) break;
         if (batch.minSeq === null || batch.minSeq >= beforeSeq || page === 3) {
@@ -123,8 +143,12 @@ async function readStep(version: SwipeVersion, deps: ManifestDiscoveryDeps, issu
       }
     } else if (deps.getRunEvents) {
       events.push(...await deps.getRunEvents(runId));
+      throwIfAborted(signal);
     }
-  } catch {
+  } catch (err) {
+    if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      throw err;
+    }
     issues.add('missing_events');
   }
   const { target, latest } = findPersistCommit(events, stateId);
@@ -169,7 +193,9 @@ export async function discoverPersistManifest(
   floors: FloorEntry[],
   deps: ManifestDiscoveryDeps,
   manualPaths: readonly string[] = [],
+  signal?: AbortSignal,
 ): Promise<PersistManifest> {
+  throwIfAborted(signal);
   const stateIndex = buildStateIndex(floors);
   const visited = new Set<string>();
   const issues = new Set<ManifestIssue>();
@@ -178,6 +204,7 @@ export async function discoverPersistManifest(
   let cursor = target;
   let anchored = false;
   while (true) {
+    throwIfAborted(signal);
     if (visited.has(cursor.id)) {
       issues.add('cycle');
       break;
@@ -193,7 +220,8 @@ export async function discoverPersistManifest(
         break;
       }
     }
-    const step = await readStep(cursor, deps, issues);
+    const step = await readStep(cursor, deps, issues, signal);
+    throwIfAborted(signal);
     steps.push(step);
     const baseStateId = step.commit ? step.commit.baseStateId : cursor.baseStateId;
     if (baseStateId === null) {
@@ -209,11 +237,14 @@ export async function discoverPersistManifest(
     cursor = parent;
   }
 
+  throwIfAborted(signal);
   const current = steps[0];
   if (current.mismatch) issues.add('state_mismatch');
   let source: ManifestSource = anchored && steps.every(step => step.commit) ? 'replay' : 'partial';
-  if (issues.has('missing_ancestor') && current.commit) {
+  if (source === 'partial' && current.commit && !issues.has('cycle') && current.commit.baseStateId !== null) {
+    throwIfAborted(signal);
     const snapshot = await readSnapshot(target.runId, deps).catch(() => null);
+    throwIfAborted(signal);
     if (snapshot && snapshot.baseStateId === current.commit.baseStateId) {
       base = { files: new Map(snapshot.files.map(file => [file.path, file])), directories: new Set(snapshot.directories) };
       source = 'snapshot';

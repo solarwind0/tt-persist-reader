@@ -12,13 +12,13 @@ import {
   type PersistTree,
 } from '../core/persist-snapshot';
 import {
-  createVersionId,
   extractFloorsFromMessages,
   mergeFloorsDescending,
   type FloorEntry,
   type SwipeVersion,
 } from '../core/versions';
 import {
+  computeContentHash,
   parseSummaryDocument,
   resolveSummaryPathFromManifest,
   validateSummaryFilePath,
@@ -31,12 +31,33 @@ import type {
   RunningSource,
   SummaryDocument,
 } from '../recall/contracts';
-import type { AgentRunEvent, ChatHandle, HostClient, RawChatMessage } from './types';
+import type {
+  AgentRunEvent,
+  ChatHandle,
+  ChatHistoryPage,
+  HostClient,
+  RawChatMessage,
+} from './types';
 
 const BASE_SCAN_PAGE_SIZE = 40;
 const MAX_BASE_SCAN_PAGES = 20;
 const MANIFEST_EXTRA_ANCESTOR_PAGES = 3;
-const MAX_RUNNING_EVENT_PAGES = 16;
+const RUNNING_EVENT_PAGE_LIMIT = 500;
+const MAX_RUNNING_EVENT_PAGES_CEILING = 200;
+
+export type BaseScanReason = 'base-scan-truncated' | 'aborted' | 'no-chat' | 'no-committed-base';
+
+export interface ResolveBaseDiagnostic {
+  base: RecallBase | null;
+  reason?: BaseScanReason;
+}
+
+type RunningEventsIncompleteReason = 'events-truncated' | 'events-read-failed';
+
+interface RunningEventsReadResult {
+  events: AgentRunEvent[];
+  incompleteReason: RunningEventsIncompleteReason | null;
+}
 
 function createAbortError(message = 'Operation aborted'): Error {
   const err = new Error(message);
@@ -48,6 +69,29 @@ function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
     throw createAbortError();
   }
+}
+
+function isHexSha256(value: string): boolean {
+  return /^[0-9a-f]{64}$/.test(value);
+}
+
+function doesLoadedFileMatchExpectedSha(
+  expectedShaRaw: string | undefined,
+  file: { text: string; sha256?: string },
+): boolean {
+  const expected = typeof expectedShaRaw === 'string' ? expectedShaRaw.trim().toLowerCase() : '';
+  if (!expected) return true;
+  const hostSha = typeof file.sha256 === 'string' ? file.sha256.trim().toLowerCase() : '';
+  if (isHexSha256(expected)) {
+    const computed = computeContentHash(file.text).toLowerCase();
+    if (computed !== expected) return false;
+    if (hostSha && isHexSha256(hostSha) && hostSha !== expected) return false;
+    return true;
+  }
+  if (hostSha) {
+    return hostSha === expected;
+  }
+  return true;
 }
 
 export interface CommittedTopLevelAgent {
@@ -118,13 +162,13 @@ async function scanHistoryForBase(
   handle: ChatHandle,
   stableChatId: string,
   frame: GenerationFrame | null,
-): Promise<RecallBase | null> {
+): Promise<ResolveBaseDiagnostic> {
   let page = await host.readHistoryTail(handle, BASE_SCAN_PAGE_SIZE);
   let excludedTargetOnce = false;
 
   for (let pageCount = 0; pageCount < MAX_BASE_SCAN_PAGES; pageCount++) {
     if (frame?.signal.aborted) {
-      return null;
+      return { base: null, reason: 'aborted' };
     }
 
     for (let i = page.messages.length - 1; i >= 0; i--) {
@@ -138,27 +182,33 @@ async function scanHistoryForBase(
       }
 
       return {
-        kind: 'committed',
-        stableChatId,
-        runId: agent.runId,
-        stateId: agent.stateId,
-        messageIndex,
-        swipeIndex: agent.swipeIndex,
+        base: {
+          kind: 'committed',
+          stableChatId,
+          runId: agent.runId,
+          stateId: agent.stateId,
+          messageIndex,
+          swipeIndex: agent.swipeIndex,
+        },
       };
     }
 
-    if (!page.hasMoreBefore || pageCount + 1 >= MAX_BASE_SCAN_PAGES) {
-      break;
+    if (!page.hasMoreBefore) {
+      return { base: null, reason: 'no-committed-base' };
+    }
+
+    if (pageCount + 1 >= MAX_BASE_SCAN_PAGES) {
+      return { base: null, reason: 'base-scan-truncated' };
     }
 
     const previous = await host.readHistoryBefore(handle, page, BASE_SCAN_PAGE_SIZE);
     if (previous.startIndex >= page.startIndex) {
-      break;
+      return { base: null, reason: 'base-scan-truncated' };
     }
     page = previous;
   }
 
-  return null;
+  return { base: null, reason: 'base-scan-truncated' };
 }
 
 function basename(path: string): string {
@@ -205,28 +255,105 @@ function buildRunningManifest(
 async function readRunningEventsAscending(
   host: HostClient,
   runId: string,
-  signal: AbortSignal,
-): Promise<AgentRunEvent[]> {
+  execution: RecallExecution,
+): Promise<RunningEventsReadResult> {
   const collected: AgentRunEvent[] = [];
   let afterSeq = 0;
+  let incompleteReason: RunningEventsIncompleteReason | null = null;
 
-  for (let page = 0; page < MAX_RUNNING_EVENT_PAGES; page++) {
-    throwIfAborted(signal);
-    const result = await host.readRunEvents({ runId, afterSeq, limit: 500 });
-    throwIfAborted(signal);
+  const hasFiniteDeadline = Number.isFinite(execution.deadline);
+  const initialRemaining = hasFiniteDeadline
+    ? Math.max(0, execution.deadline - performance.now())
+    : Infinity;
+  const reserveMs = hasFiniteDeadline ? Math.min(500, initialRemaining * 0.15) : 0;
+  const paginationDeadline = hasFiniteDeadline ? execution.deadline - reserveMs : Infinity;
+
+  for (let page = 0; ; page++) {
+    throwIfAborted(execution.signal);
+    if (page >= MAX_RUNNING_EVENT_PAGES_CEILING) {
+      incompleteReason = 'events-truncated';
+      break;
+    }
+    if (hasFiniteDeadline && performance.now() >= paginationDeadline) {
+      incompleteReason = 'events-truncated';
+      break;
+    }
+
+    let result;
+    try {
+      result = await host.readRunEvents({
+        runId,
+        afterSeq,
+        limit: RUNNING_EVENT_PAGE_LIMIT,
+      });
+    } catch (err) {
+      if (execution.signal.aborted) {
+        throw err;
+      }
+      // Keep all already-collected events and distinguish page read failure explicitly
+      incompleteReason = 'events-read-failed';
+      break;
+    }
+
+    throwIfAborted(execution.signal);
     const fresh = result.events.filter((ev) => ev.seq > afterSeq);
     if (fresh.length === 0 || result.maxSeq === null || result.maxSeq <= afterSeq) {
       break;
     }
     collected.push(...fresh);
-    if (result.events.length < 500) {
+    if (result.events.length < RUNNING_EVENT_PAGE_LIMIT) {
       break;
     }
     afterSeq = result.maxSeq;
   }
 
   collected.sort((a, b) => a.seq - b.seq);
-  return collected;
+  return { events: collected, incompleteReason };
+}
+
+function makeIncompleteSentinelDocument(
+  source: RunningSource,
+  settings: RecallSettings,
+  incompleteReason: RunningEventsIncompleteReason,
+  explicitFilePath?: string,
+  resolvedHint?: Pick<SummaryDocument, 'path' | 'pathSource'>,
+): SummaryDocument {
+  if (resolvedHint) {
+    return {
+      source,
+      path: resolvedHint.path,
+      pathSource: resolvedHint.pathSource,
+      sha256: '',
+      entries: [],
+      logicalLines: [],
+      incomplete: true,
+      incompleteReason,
+    };
+  }
+  const validatedCustom =
+    explicitFilePath && settings.pull.allowCustomFilePath
+      ? validateSummaryFilePath(explicitFilePath)
+      : null;
+  const path =
+    validatedCustom ??
+    (settings.pathMode === 'manual'
+      ? validateSummaryFilePath(settings.manualPath) ?? settings.manualPath
+      : '');
+  const pathSource: SummaryDocument['pathSource'] = validatedCustom
+    ? 'tool-arg'
+    : settings.pathMode === 'manual'
+      ? 'manual'
+      : 'auto-manifest';
+  return {
+    source,
+    path,
+    pathSource,
+    sha256: '',
+    entries: [],
+    logicalLines: [],
+    incomplete: true,
+    incompleteReason,
+  };
 }
 
 function resolveVerifiedSummaryPath(
@@ -276,7 +403,10 @@ export interface RecallSourceAdapterOptions {
 
 export interface RecallSourceAdapter {
   resolveBase: (frame: GenerationFrame) => Promise<RecallBase | null>;
+  resolveBaseWithReason: (frame: GenerationFrame) => Promise<ResolveBaseDiagnostic>;
   resolveCurrentChatBase: () => Promise<RecallBase | null>;
+  resolveCurrentChatBaseWithReason: () => Promise<ResolveBaseDiagnostic>;
+  getLastBaseScanReason: () => BaseScanReason | null;
   loadDocument: (execution: RecallExecution, filePath?: string) => Promise<SummaryDocument | null>;
 }
 
@@ -284,33 +414,88 @@ export function createRecallSourceAdapter(
   options: RecallSourceAdapterOptions,
 ): RecallSourceAdapter {
   const { host, getSettings } = options;
+  let lastBaseScanReason: BaseScanReason | null = null;
 
-  async function resolveBase(frame: GenerationFrame): Promise<RecallBase | null> {
-    if (frame.signal.aborted) return null;
-    if (typeof host.getCurrentChatKey !== 'function') return null;
+  async function resolveBaseWithReason(frame: GenerationFrame): Promise<ResolveBaseDiagnostic> {
+    if (frame.signal.aborted) {
+      lastBaseScanReason = 'aborted';
+      return { base: null, reason: 'aborted' };
+    }
+    if (typeof host.getCurrentChatKey !== 'function') {
+      lastBaseScanReason = 'no-chat';
+      return { base: null, reason: 'no-chat' };
+    }
     const { stableChatId, handle } = await host.getCurrentChatKey();
-    if (frame.signal.aborted || !handle || !stableChatId) {
-      return null;
+    if (frame.signal.aborted) {
+      lastBaseScanReason = 'aborted';
+      return { base: null, reason: 'aborted' };
+    }
+    if (!handle || !stableChatId) {
+      lastBaseScanReason = 'no-chat';
+      return { base: null, reason: 'no-chat' };
     }
     if (frame.stableChatId && stableChatId !== frame.stableChatId) {
-      return null;
+      lastBaseScanReason = 'no-chat';
+      return { base: null, reason: 'no-chat' };
     }
-    return await scanHistoryForBase(host, handle, stableChatId, frame);
+    const result = await scanHistoryForBase(host, handle, stableChatId, frame);
+    lastBaseScanReason = result.reason ?? null;
+    return result;
+  }
+
+  async function resolveBase(frame: GenerationFrame): Promise<RecallBase | null> {
+    const result = await resolveBaseWithReason(frame);
+    return result.base;
+  }
+
+  async function resolveCurrentChatBaseWithReason(): Promise<ResolveBaseDiagnostic> {
+    if (typeof host.getCurrentChatKey !== 'function') {
+      lastBaseScanReason = 'no-chat';
+      return { base: null, reason: 'no-chat' };
+    }
+    const { stableChatId, handle } = await host.getCurrentChatKey();
+    if (!handle || !stableChatId) {
+      lastBaseScanReason = 'no-chat';
+      return { base: null, reason: 'no-chat' };
+    }
+    const result = await scanHistoryForBase(host, handle, stableChatId, null);
+    lastBaseScanReason = result.reason ?? null;
+    return result;
   }
 
   async function resolveCurrentChatBase(): Promise<RecallBase | null> {
-    if (typeof host.getCurrentChatKey !== 'function') return null;
-    const { stableChatId, handle } = await host.getCurrentChatKey();
-    if (!handle || !stableChatId) {
-      return null;
+    const result = await resolveCurrentChatBaseWithReason();
+    return result.base;
+  }
+
+  async function readMessageAtIndex(
+    handle: ChatHandle,
+    targetIndex: number,
+    signal: AbortSignal,
+  ): Promise<RawChatMessage | null> {
+    let page = await host.readHistoryTail(handle, BASE_SCAN_PAGE_SIZE);
+    throwIfAborted(signal);
+    for (let pageCount = 0; pageCount < MAX_BASE_SCAN_PAGES; pageCount++) {
+      const offset = targetIndex - page.startIndex;
+      if (offset >= 0 && offset < page.messages.length) {
+        return page.messages[offset] ?? null;
+      }
+      if (!page.hasMoreBefore || page.startIndex <= targetIndex || pageCount + 1 >= MAX_BASE_SCAN_PAGES) {
+        break;
+      }
+      const previous = await host.readHistoryBefore(handle, page, BASE_SCAN_PAGE_SIZE);
+      throwIfAborted(signal);
+      if (previous.startIndex >= page.startIndex) break;
+      page = previous;
     }
-    return await scanHistoryForBase(host, handle, stableChatId, null);
+    return null;
   }
 
   async function loadCommittedDocument(
     source: RecallBase,
     execution: RecallExecution,
     filePath?: string,
+    allowShaRetry = true,
   ): Promise<SummaryDocument | null> {
     throwIfAborted(execution.signal);
     if (typeof host.getCurrentChatKey !== 'function') return null;
@@ -320,8 +505,17 @@ export function createRecallSourceAdapter(
       return null;
     }
 
+    let matchedRawMessage: RawChatMessage | null = null;
+    const captureTargetMessage = (p: ChatHistoryPage) => {
+      const offset = source.messageIndex - p.startIndex;
+      if (offset >= 0 && offset < p.messages.length) {
+        matchedRawMessage = p.messages[offset] ?? null;
+      }
+    };
+
     let page = await host.readHistoryTail(handle, BASE_SCAN_PAGE_SIZE);
     throwIfAborted(execution.signal);
+    captureTargetMessage(page);
     let floors: FloorEntry[] = extractFloorsFromMessages(page.messages, page.startIndex);
     let pagesAfterTarget = page.startIndex <= source.messageIndex ? 1 : 0;
 
@@ -333,6 +527,7 @@ export function createRecallSourceAdapter(
       throwIfAborted(execution.signal);
       if (previous.startIndex >= page.startIndex) break;
       page = previous;
+      captureTargetMessage(page);
       floors = mergeFloorsDescending(
         floors,
         extractFloorsFromMessages(page.messages, page.startIndex),
@@ -342,39 +537,54 @@ export function createRecallSourceAdapter(
       }
     }
 
+    // N03: Strictly re-validate that the message still exists and its TOP-LEVEL active swipe still matches base
+    if (!matchedRawMessage) {
+      return null;
+    }
+    const liveActive = extractCommittedTopLevelAgent(matchedRawMessage);
+    if (
+      !liveActive ||
+      liveActive.swipeIndex !== source.swipeIndex ||
+      liveActive.runId !== source.runId ||
+      liveActive.stateId !== source.stateId
+    ) {
+      return null;
+    }
+
+    // NEVER accept an inactive swipe from floor.swipes and NEVER fabricate a synthetic version
     let targetVersion: SwipeVersion | null = null;
     for (const floor of floors) {
       if (floor.messageIndex !== source.messageIndex) continue;
-      const exact = floor.swipes.find(
+      const active = floor.activeVersion;
+      if (
+        active &&
+        active.isActiveSwipe &&
+        active.swipeIndex === source.swipeIndex &&
+        active.runId === source.runId &&
+        active.stateId === source.stateId
+      ) {
+        targetVersion = active;
+        break;
+      }
+      const exactActive = floor.swipes.find(
         (sw) =>
+          sw.isActiveSwipe &&
           sw.swipeIndex === source.swipeIndex &&
           sw.runId === source.runId &&
           sw.stateId === source.stateId,
       );
-      if (exact) {
-        targetVersion = exact;
+      if (exactActive) {
+        targetVersion = exactActive;
         break;
       }
     }
 
     if (!targetVersion) {
-      targetVersion = {
-        id: createVersionId(source.messageIndex, source.swipeIndex, source.runId, source.stateId),
-        messageIndex: source.messageIndex,
-        swipeIndex: source.swipeIndex,
-        isActiveSwipe: true,
-        runId: source.runId,
-        stateId: source.stateId,
-        baseStateId: null,
-        changeCount: 0,
-        status: 'committed',
-        characterName: 'Assistant',
-        previewSnippet: '',
-      };
+      return null;
     }
 
     throwIfAborted(execution.signal);
-    // Pass EMPTY manualPaths ([]): never probe speculative paths
+    // Pass EMPTY manualPaths ([]): never probe speculative paths; pass execution.signal for early-exit
     const manifest = await discoverPersistManifest(
       targetVersion,
       floors,
@@ -383,6 +593,7 @@ export function createRecallSourceAdapter(
         readWorkspaceFile: (runId, path) => host.readWorkspaceFile(runId, path),
       },
       [],
+      execution.signal,
     );
     throwIfAborted(execution.signal);
 
@@ -396,6 +607,33 @@ export function createRecallSourceAdapter(
     const file = await host.readWorkspaceFile(source.runId, resolved.path);
     throwIfAborted(execution.signal);
     if (!file) {
+      return null;
+    }
+
+    // N03: Verify loaded file SHA-256 against manifest's trusted sha256 to catch concurrent /fix mutations
+    const manifestEntry = manifest.byPath.get(resolved.path);
+    if (!doesLoadedFileMatchExpectedSha(manifestEntry?.sha256, file)) {
+      if (allowShaRetry) {
+        const freshMessage = await readMessageAtIndex(handle, source.messageIndex, execution.signal);
+        const freshActive = extractCommittedTopLevelAgent(freshMessage);
+        if (
+          freshActive &&
+          freshActive.runId === source.runId &&
+          freshActive.swipeIndex === source.swipeIndex &&
+          freshActive.stateId !== source.stateId
+        ) {
+          const updatedSource: RecallBase = {
+            ...source,
+            stateId: freshActive.stateId,
+          };
+          return await loadCommittedDocument(
+            updatedSource,
+            { ...execution, source: updatedSource },
+            filePath,
+            false,
+          );
+        }
+      }
       return null;
     }
 
@@ -414,6 +652,12 @@ export function createRecallSourceAdapter(
   ): Promise<SummaryDocument | null> {
     // NEVER call api.chat.current.handle() inside a running tool call (user may switch chats mid-run)
     throwIfAborted(execution.signal);
+
+    const settings = getSettings();
+    if (filePath && (!settings.pull.allowCustomFilePath || !validateSummaryFilePath(filePath))) {
+      return null;
+    }
+
     const snapshotFile = await host.readWorkspaceFile(source.runId, 'input/persist_snapshot.json');
     throwIfAborted(execution.signal);
 
@@ -435,15 +679,11 @@ export function createRecallSourceAdapter(
       }
     }
 
-    let events: AgentRunEvent[] = [];
-    try {
-      events = await readRunningEventsAscending(host, source.runId, execution.signal);
-    } catch (err) {
-      if (execution.signal.aborted) {
-        throw err;
-      }
-      events = [];
-    }
+    const { events, incompleteReason } = await readRunningEventsAscending(
+      host,
+      source.runId,
+      execution,
+    );
 
     const liveChanges: PersistentChange[] = [];
     const writtenPaths = new Set<string>();
@@ -480,12 +720,14 @@ export function createRecallSourceAdapter(
 
     const liveTree = applyPersistChanges(baseTree, liveChanges);
     if (liveTree.files.size === 0) {
-      // Never blindly guess a path when neither snapshot nor events establish a file
+      // Never blindly guess a path; return an incomplete sentinel when event replay was truncated/failed
+      if (incompleteReason) {
+        return makeIncompleteSentinelDocument(source, settings, incompleteReason, filePath);
+      }
       return null;
     }
 
     const liveManifest = buildRunningManifest(source, baseStateId, liveTree, writtenPaths);
-    const settings = getSettings();
     const resolved = resolveVerifiedSummaryPath(
       liveManifest,
       settings,
@@ -493,6 +735,9 @@ export function createRecallSourceAdapter(
       filePath,
     );
     if (!resolved) {
+      if (incompleteReason) {
+        return makeIncompleteSentinelDocument(source, settings, incompleteReason, filePath);
+      }
       return null;
     }
 
@@ -500,15 +745,32 @@ export function createRecallSourceAdapter(
     const file = await host.readWorkspaceFile(source.runId, resolved.path);
     throwIfAborted(execution.signal);
     if (!file) {
+      if (incompleteReason) {
+        return makeIncompleteSentinelDocument(
+          source,
+          settings,
+          incompleteReason,
+          filePath,
+          resolved,
+        );
+      }
       return null;
     }
 
-    return parseSummaryDocument(file.text, {
+    const parsedDoc = parseSummaryDocument(file.text, {
       source,
       path: resolved.path,
       pathSource: resolved.pathSource,
       sha256: file.sha256,
     });
+    if (incompleteReason) {
+      return {
+        ...parsedDoc,
+        incomplete: true,
+        incompleteReason,
+      };
+    }
+    return parsedDoc;
   }
 
   async function loadDocument(
@@ -523,7 +785,10 @@ export function createRecallSourceAdapter(
 
   return {
     resolveBase,
+    resolveBaseWithReason,
     resolveCurrentChatBase,
+    resolveCurrentChatBaseWithReason,
+    getLastBaseScanReason: () => lastBaseScanReason,
     loadDocument,
   };
 }

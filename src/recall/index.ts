@@ -1,5 +1,8 @@
 export * from './contracts';
-export { DEFAULT_RECALL_SETTINGS, normalizeRecallSettings, mergeRecallSettings } from './defaults';
+export {
+  DEFAULT_RECALL_SETTINGS, normalizeRecallSettings, mergeRecallSettings,
+  matchKnownEmbeddingModel, getEffectiveEmbeddingBatchSize,
+} from './defaults';
 export { normalizeModelEndpoint, computeModelFingerprint, formatQueryForEmbedding } from './embedding';
 export { parseSummaryDocument, computeContentHash } from './summary-parser';
 export { resolveSummaryPathFromManifest, validateSummaryFilePath } from './path-resolver';

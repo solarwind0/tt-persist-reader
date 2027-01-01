@@ -1,4 +1,5 @@
 import type { QueryScore, RecallHit, RecallTrace, RecallTraceKind } from './contracts';
+import { remember } from './lru';
 
 let sequence = 0;
 export function startTrace(kind: RecallTraceKind, stableChatId: string): RecallTrace {
@@ -61,7 +62,7 @@ export function createTraceStore() {
     const ring = chats.get(trace.stableChatId) ?? { entries: [], next: 0 };
     ring.entries[ring.next] = traceCopy(trace);
     ring.next = (ring.next + 1) % capacity;
-    chats.set(trace.stableChatId, ring);
+    remember(chats, trace.stableChatId, ring, 50);
     notify();
   }
   function getTraces(chatId?: string) {

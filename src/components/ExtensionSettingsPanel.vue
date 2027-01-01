@@ -21,6 +21,7 @@ const props = defineProps<{
 const { t } = useI18n();
 const recallUi = inject(RECALL_UI_KEY, null);
 const expanded = ref(false);
+const retryingRecallSave = ref(false);
 
 const recallIndexSummary = computed(() => {
   const stats = recallUi?.indexStats.value;
@@ -40,6 +41,16 @@ function onToggleRecallEnabled(e: Event) {
 function onOpenRecallConsole() {
   if (!recallUi) return;
   void recallUi.openConsole();
+}
+
+async function onRetryRecallSave() {
+  if (!recallUi || retryingRecallSave.value) return;
+  retryingRecallSave.value = true;
+  try {
+    await recallUi.retrySaveSettings();
+  } finally {
+    retryingRecallSave.value = false;
+  }
 }
 
 function themeName(id: ReaderThemeId): string {
@@ -221,6 +232,28 @@ function onFloorLimitChange(e: Event) {
 
         <div class="ttpr-setting-hint ttpr-recall-panel-coverage">
           {{ recallIndexSummary }}
+        </div>
+
+        <div
+          v-if="recallUi.settingsSaveError.value"
+          class="ttpr-setting-hint ttpr-recall-panel-error"
+          role="alert"
+        >
+          <span>
+            {{ t('recall.settingsSaveError', { message: recallUi.settingsSaveError.value }) }}
+          </span>
+          <button
+            type="button"
+            class="menu_button ttpr-recall-panel-retry-btn"
+            :disabled="retryingRecallSave"
+            @click="onRetryRecallSave"
+          >
+            {{
+              retryingRecallSave
+                ? t('recall.settingsRetryingSave')
+                : t('recall.settingsRetrySave')
+            }}
+          </button>
         </div>
 
         <div class="ttpr-setting-row">

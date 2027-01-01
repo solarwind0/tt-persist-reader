@@ -95,6 +95,11 @@ function makeMockRecallUi(overrides?: {
   settings?: Partial<RecallSettings>;
   embeddingCredential?: CredentialStatus;
   rerankCredential?: CredentialStatus;
+  credentialBusy?: boolean;
+  credentialError?: string | null;
+  settingsSaveError?: string | null;
+  currentChatId?: string | null;
+  traceScope?: 'current-chat' | 'all';
   indexStats?: IndexStats | null;
   rebuildProgress?: RebuildProgress;
   traces?: RecallTrace[];
@@ -103,6 +108,9 @@ function makeMockRecallUi(overrides?: {
   sandboxError?: string | null;
   toolRegistered?: boolean;
   macroEngineMode?: 'new' | 'legacy' | 'unknown';
+  retrySaveSettings?: RecallUiPort['retrySaveSettings'];
+  saveCredential?: RecallUiPort['saveCredential'];
+  clearCredential?: RecallUiPort['clearCredential'];
   testModel?: RecallUiPort['testModel'];
   runSandboxSearch?: RecallUiPort['runSandboxSearch'];
 }) {
@@ -123,6 +131,13 @@ function makeMockRecallUi(overrides?: {
       storage: 'none',
     },
   );
+  const credentialBusy = ref<boolean>(overrides?.credentialBusy ?? false);
+  const credentialError = ref<string | null>(overrides?.credentialError ?? null);
+  const settingsSaveError = ref<string | null>(overrides?.settingsSaveError ?? null);
+  const currentChatId = ref<string | null>(
+    overrides?.currentChatId !== undefined ? overrides.currentChatId : 'chat-demo-1',
+  );
+  const traceScope = ref<'current-chat' | 'all'>(overrides?.traceScope ?? 'current-chat');
   const indexStats = ref<IndexStats | null>(
     overrides?.indexStats !== undefined
       ? overrides.indexStats
@@ -167,22 +182,36 @@ function makeMockRecallUi(overrides?: {
     Object.assign(settings, patch);
   });
 
-  const saveCredential = vi.fn(async (service: 'embedding' | 'rerank', apiKey: string) => {
-    const tail = apiKey.slice(-4);
-    const next: CredentialStatus = {
-      configured: true,
-      storage: settings.credentialStorage,
-      maskedPreview: `sk-***${tail}`,
-    };
-    if (service === 'embedding') embeddingCredential.value = next;
-    else rerankCredential.value = next;
-  });
+  const retrySaveSettings = vi.fn<RecallUiPort['retrySaveSettings']>(
+    overrides?.retrySaveSettings ??
+      (async () => {
+        settingsSaveError.value = null;
+      }),
+  );
 
-  const clearCredential = vi.fn(async (service: 'embedding' | 'rerank') => {
-    const next: CredentialStatus = { configured: false, storage: 'none' };
-    if (service === 'embedding') embeddingCredential.value = next;
-    else rerankCredential.value = next;
-  });
+  const saveCredential = vi.fn<RecallUiPort['saveCredential']>(
+    overrides?.saveCredential ??
+      (async (service, apiKey) => {
+        const tail = apiKey.slice(-4);
+        const next: CredentialStatus = {
+          configured: true,
+          storage: settings.credentialStorage,
+          maskedPreview: `sk-***${tail}`,
+          error: null,
+        };
+        if (service === 'embedding') embeddingCredential.value = next;
+        else rerankCredential.value = next;
+      }),
+  );
+
+  const clearCredential = vi.fn<RecallUiPort['clearCredential']>(
+    overrides?.clearCredential ??
+      (async (service) => {
+        const next: CredentialStatus = { configured: false, storage: 'none', error: null };
+        if (service === 'embedding') embeddingCredential.value = next;
+        else rerankCredential.value = next;
+      }),
+  );
 
   const testModel = vi.fn<RecallUiPort['testModel']>(
     overrides?.testModel ??
@@ -200,14 +229,17 @@ function makeMockRecallUi(overrides?: {
   );
 
   const refreshIndexStats = vi.fn(async () => {});
-  const startRebuild = vi.fn(async () => {});
+  const startRebuild = vi.fn<RecallUiPort['startRebuild']>(async () => {});
   const cancelRebuild = vi.fn();
   const clearVectorCache = vi.fn(async () => {});
   const runSandboxSearch = vi.fn<RecallUiPort['runSandboxSearch']>(
     overrides?.runSandboxSearch ?? (async () => sandboxResult.value),
   );
   const cancelSandboxSearch = vi.fn();
-  const clearTraces = vi.fn(() => {
+  const setTraceScope = vi.fn<RecallUiPort['setTraceScope']>((scope) => {
+    traceScope.value = scope;
+  });
+  const clearTraces = vi.fn<RecallUiPort['clearTraces']>(() => {
     traces.value = [];
   });
   const openConsole = vi.fn(async () => {
@@ -218,6 +250,11 @@ function makeMockRecallUi(overrides?: {
     settings,
     embeddingCredential,
     rerankCredential,
+    credentialBusy,
+    credentialError,
+    settingsSaveError,
+    currentChatId,
+    traceScope,
     indexStats,
     indexStatsLoading,
     rebuildProgress,
@@ -228,6 +265,7 @@ function makeMockRecallUi(overrides?: {
     toolRegistered,
     macroEngineMode,
     updateSettings,
+    retrySaveSettings,
     saveCredential,
     clearCredential,
     testModel,
@@ -237,6 +275,7 @@ function makeMockRecallUi(overrides?: {
     clearVectorCache,
     runSandboxSearch,
     cancelSandboxSearch,
+    setTraceScope,
     clearTraces,
     openConsole,
   };
@@ -245,6 +284,7 @@ function makeMockRecallUi(overrides?: {
     port,
     spies: {
       updateSettings,
+      retrySaveSettings,
       saveCredential,
       clearCredential,
       testModel,
@@ -254,6 +294,7 @@ function makeMockRecallUi(overrides?: {
       clearVectorCache,
       runSandboxSearch,
       cancelSandboxSearch,
+      setTraceScope,
       clearTraces,
       openConsole,
     },
@@ -1081,5 +1122,813 @@ describe('RecallSettings configuration controls', () => {
       }),
     );
     expect(instructionTextarea.value).toBe('Custom recall prompt');
+  });
+});
+
+describe('v0.3.2 P0-1, P0-2, P2-1 error feedback & credential busy locks', () => {
+  it('renders credentialStatus.error without misleading "Not configured" and surfaces credentialError', async () => {
+    const { port } = makeMockRecallUi({
+      embeddingCredential: {
+        configured: false,
+        storage: 'extension-store',
+        error: 'Extension store read failed (I/O error)',
+      },
+      credentialError: 'Storage migration failed: disk locked',
+    });
+    const { el } = mountWithRecall(RecallConsole, { recallUi: port }, port);
+
+    const embCard = el.querySelector<HTMLElement>('[data-service="embedding"]')!;
+    const credPill = embCard.querySelector<HTMLElement>('.ttpr-recall-cred-pill')!;
+    expect(credPill.classList.contains('is-error')).toBe(true);
+    expect(credPill.textContent).toContain(enMessages['recall.apiKeyStatusError']);
+    expect(credPill.textContent).not.toContain(enMessages['recall.apiKeyUnconfigured']);
+
+    expect(embCard.querySelector('.ttpr-recall-cred-error')?.textContent).toContain(
+      'Extension store read failed (I/O error)',
+    );
+    expect(el.querySelector('.ttpr-recall-storage-cred-error')?.textContent).toContain(
+      'Storage migration failed: disk locked',
+    );
+
+    // Switching away from Settings still keeps credentialError visible via console banner
+    el.querySelector<HTMLButtonElement>('[data-recall-tab="traces"]')!.click();
+    await nextTick();
+    expect(el.querySelector('.ttpr-recall-cred-error-banner')?.textContent).toContain(
+      'Storage migration failed: disk locked',
+    );
+  });
+
+  it('disables credential-storage selector and API key Save/Clear controls while credentialBusy is true', async () => {
+    const { port, spies } = makeMockRecallUi({
+      embeddingCredential: {
+        configured: true,
+        storage: 'extension-store',
+        maskedPreview: 'sk-***1234',
+      },
+      credentialBusy: true,
+    });
+    const { el } = mountWithRecall(RecallConsole, { recallUi: port }, port);
+
+    const storageButtons = Array.from(
+      el.querySelectorAll<HTMLButtonElement>('.ttpr-recall-cred-storage-btn'),
+    );
+    expect(storageButtons.length).toBe(2);
+    for (const btn of storageButtons) {
+      expect(btn.disabled).toBe(true);
+      btn.click();
+    }
+    expect(spies.updateSettings).not.toHaveBeenCalled();
+
+    const embCard = el.querySelector<HTMLElement>('[data-service="embedding"]')!;
+    const keyInput = embCard.querySelector<HTMLInputElement>('.ttpr-recall-key-input')!;
+    const saveBtn = embCard.querySelector<HTMLButtonElement>('.ttpr-recall-save-key-btn')!;
+    const clearBtn = embCard.querySelector<HTMLButtonElement>('.ttpr-recall-clear-key-btn')!;
+
+    expect(keyInput.disabled).toBe(true);
+    expect(saveBtn.disabled).toBe(true);
+    expect(clearBtn.disabled).toBe(true);
+
+    // Releasing credentialBusy re-enables storage selector and Clear button
+    port.credentialBusy.value = false;
+    await nextTick();
+    expect(storageButtons.every((b) => !b.disabled)).toBe(true);
+    expect(clearBtn.disabled).toBe(false);
+  });
+
+  it('shows settingsSaveError banner with Retry button in RecallConsole and ExtensionSettingsPanel', async () => {
+    const { port, spies } = makeMockRecallUi({
+      settingsSaveError: 'Quota exceeded while persisting recall settings',
+    });
+    const { el } = mountWithRecall(RecallConsole, { recallUi: port }, port);
+
+    const banner = el.querySelector<HTMLElement>('.ttpr-recall-save-error-banner[role="alert"]')!;
+    expect(banner).toBeTruthy();
+    expect(banner.textContent).toContain('Quota exceeded while persisting recall settings');
+
+    const retryBtn = banner.querySelector<HTMLButtonElement>('.ttpr-recall-retry-save-btn')!;
+    retryBtn.click();
+    await nextTick();
+    await Promise.resolve();
+    await nextTick();
+    expect(spies.retrySaveSettings).toHaveBeenCalledTimes(1);
+    expect(el.querySelector('.ttpr-recall-save-error-banner')).toBeNull();
+
+    // Also verified inside ExtensionSettingsPanel when settingsSaveError is active
+    port.settingsSaveError.value = 'Write rejected';
+    const { controller } = makeReaderController({ isOpen: false });
+    const readerSettings = makeReaderSettings();
+    const { el: panelEl } = mountWithRecall(
+      ExtensionSettingsPanel,
+      { controller, settings: readerSettings },
+      port,
+    );
+    const panelErr = panelEl.querySelector<HTMLElement>('.ttpr-recall-panel-error[role="alert"]')!;
+    expect(panelErr).toBeTruthy();
+    expect(panelErr.textContent).toContain('Write rejected');
+    panelErr.querySelector<HTMLButtonElement>('.ttpr-recall-panel-retry-btn')!.click();
+    await nextTick();
+    await Promise.resolve();
+    await nextTick();
+    expect(spies.retrySaveSettings).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('v0.3.2 P1-2 Sandbox limits & active maxTotalHits hint', () => {
+  it('clamps out-of-range Sandbox DOM values against RECALL_LIMITS and shows effective maxTotalHits', async () => {
+    const { port, spies } = makeMockRecallUi();
+    const { el } = mountWithRecall(RecallConsole, { recallUi: port }, port);
+
+    el.querySelector<HTMLButtonElement>('[data-recall-tab="sandbox"]')!.click();
+    await nextTick();
+
+    // Initially pull.maxTotalHits is 12 and topK is 5 -> effective maxTotalHits = 12
+    const maxHitsHint = el.querySelector<HTMLElement>('.ttpr-sandbox-max-hits-hint')!;
+    expect(maxHitsHint.textContent).toContain('12');
+
+    const topKInput = el.querySelector<HTMLInputElement>('.ttpr-sandbox-topk')!;
+    const excludeInput = el.querySelector<HTMLInputElement>('.ttpr-sandbox-exclude')!;
+    const contextInput = el.querySelector<HTMLInputElement>('.ttpr-sandbox-context')!;
+    const thresholdInput = el.querySelector<HTMLInputElement>('.ttpr-sandbox-threshold')!;
+
+    topKInput.value = '99';
+    topKInput.dispatchEvent(new Event('change'));
+    excludeInput.value = '999';
+    excludeInput.dispatchEvent(new Event('change'));
+    contextInput.value = '8';
+    contextInput.dispatchEvent(new Event('change'));
+    thresholdInput.value = '1.85';
+    thresholdInput.dispatchEvent(new Event('change'));
+    await nextTick();
+
+    expect(topKInput.value).toBe('20');
+    expect(excludeInput.value).toBe('500');
+    expect(contextInput.value).toBe('3');
+    expect(thresholdInput.value).toBe('1');
+    // Raising topK to 20 above pull.maxTotalHits=12 updates active effective maxTotalHits hint to 20
+    expect(maxHitsHint.textContent).toContain('20');
+
+    const textarea = el.querySelector<HTMLTextAreaElement>('.ttpr-recall-textarea')!;
+    textarea.value = 'observatory clue';
+    textarea.dispatchEvent(new Event('input'));
+    await nextTick();
+
+    el.querySelector<HTMLButtonElement>('.ttpr-sandbox-run-btn')!.click();
+    await nextTick();
+    await Promise.resolve();
+
+    expect(spies.runSandboxSearch).toHaveBeenCalledWith({
+      queries: ['observatory clue'],
+      topK: 20,
+      excludeRecentLines: 500,
+      contextLines: 3,
+      rerankEnabled: true,
+      rerankThreshold: 1,
+    });
+  });
+});
+
+describe('v0.3.2 P1-6 Force full rebuild action', () => {
+  it('renders Force Full Rebuild button with helper text and calls startRebuild({ force: true })', async () => {
+    const { port, spies } = makeMockRecallUi();
+    const { el } = mountWithRecall(RecallConsole, { recallUi: port }, port);
+
+    const panel = el.querySelector<HTMLElement>('.ttpr-recall-index-card')!;
+    expect(panel.querySelector('.ttpr-recall-force-rebuild-hint')?.textContent).toContain(
+      enMessages['recall.indexForceRebuildHint'],
+    );
+
+    const forceBtn = panel.querySelector<HTMLButtonElement>('.ttpr-recall-force-rebuild-btn')!;
+    expect(forceBtn).toBeTruthy();
+    expect(forceBtn.textContent).toContain(enMessages['recall.indexForceRebuild']);
+
+    forceBtn.click();
+    await nextTick();
+    expect(spies.startRebuild).toHaveBeenCalledTimes(1);
+    expect(spies.startRebuild).toHaveBeenCalledWith({ force: true });
+  });
+});
+
+describe('v0.3.2 P1-8 Non-secret draft flush without ever auto-saving API keys', () => {
+  it('flushes unblurred non-secret drafts before Esc close in ReaderModal and NEVER saves API key drafts', async () => {
+    const { controller } = makeReaderController({ isOpen: true });
+    const readerSettings = makeReaderSettings();
+    const { port, spies } = makeMockRecallUi({
+      settings: { pathMode: 'manual', manualPath: 'persist/old.md' },
+    });
+
+    const { el } = mountWithRecall(ReaderModal, { controller, settings: readerSettings }, port);
+    el.querySelector<HTMLButtonElement>('.ttpr-seg-recall-btn')!.click();
+    await nextTick();
+
+    // Edit non-secret fields WITHOUT firing blur/change
+    const embCard = el.querySelector<HTMLElement>('[data-service="embedding"]')!;
+    const endpointInput = embCard.querySelector<HTMLInputElement>(
+      'input[data-model-field="embedding-endpoint"]',
+    )!;
+    endpointInput.value = 'https://unsaved-endpoint.example/v1';
+    endpointInput.dispatchEvent(new Event('input'));
+
+    const manualPathInput = el.querySelector<HTMLInputElement>(
+      'input[data-recall-field="manualPath"]',
+    )!;
+    manualPathInput.value = 'persist/new-summaries.md';
+    manualPathInput.dispatchEvent(new Event('input'));
+
+    const pushTopK = el.querySelector<HTMLInputElement>('input[data-push-field="topK"]')!;
+    pushTopK.value = '11';
+    pushTopK.dispatchEvent(new Event('input'));
+
+    // Type an unsaved API key draft (MUST NOT be saved on Esc!)
+    const keyInput = embCard.querySelector<HTMLInputElement>('.ttpr-recall-key-input')!;
+    keyInput.value = 'sk-unsaved-secret-must-not-autosave';
+    keyInput.dispatchEvent(new Event('input'));
+    await nextTick();
+
+    expect(spies.updateSettings).not.toHaveBeenCalled();
+
+    // Press Escape -> flushes non-secret drafts and closes modal
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', cancelable: true, bubbles: true }),
+    );
+    await nextTick();
+
+    expect(controller.close).toHaveBeenCalledTimes(1);
+    expect(spies.saveCredential).not.toHaveBeenCalled();
+    expect(port.settings.embedding.endpoint).toBe('https://unsaved-endpoint.example/v1');
+    expect(port.settings.manualPath).toBe('persist/new-summaries.md');
+    expect(port.settings.push.topK).toBe(11);
+  });
+
+  it('flushes unblurred non-secret drafts before sub-tab switch, Test Connection, and Rebuild while ignoring API key drafts', async () => {
+    const { port, spies } = makeMockRecallUi();
+    const { el } = mountWithRecall(RecallConsole, { recallUi: port }, port);
+
+    const embCard = el.querySelector<HTMLElement>('[data-service="embedding"]')!;
+    const batchInput = embCard.querySelector<HTMLInputElement>(
+      'input[data-embedding-field="batchSize"]',
+    )!;
+    const keyInput = embCard.querySelector<HTMLInputElement>('.ttpr-recall-key-input')!;
+
+    // 1) Unblurred batchSize + unsaved API key -> Test Connection flushes batchSize, never saves key
+    batchInput.value = '12';
+    batchInput.dispatchEvent(new Event('input'));
+    keyInput.value = 'sk-ephemeral-only-key';
+    keyInput.dispatchEvent(new Event('input'));
+    await nextTick();
+
+    embCard.querySelector<HTMLButtonElement>('.ttpr-recall-test-btn')!.click();
+    await nextTick();
+    await Promise.resolve();
+    await nextTick();
+
+    expect(port.settings.embedding.batchSize).toBe(12);
+    expect(spies.saveCredential).not.toHaveBeenCalled();
+    expect(spies.testModel).toHaveBeenCalledWith(
+      'embedding',
+      expect.objectContaining({
+        batchSize: 12,
+        ephemeralApiKey: 'sk-ephemeral-only-key',
+      }),
+    );
+
+    // 2) Unblurred dimensions -> Force Rebuild flushes dimensions before startRebuild
+    const dimInput = embCard.querySelector<HTMLInputElement>(
+      'input[data-embedding-field="dimensions"]',
+    )!;
+    dimInput.value = '512';
+    dimInput.dispatchEvent(new Event('input'));
+    await nextTick();
+
+    el.querySelector<HTMLButtonElement>('.ttpr-recall-force-rebuild-btn')!.click();
+    await nextTick();
+    await Promise.resolve();
+    await nextTick();
+
+    expect(port.settings.embedding.dimensions).toBe(512);
+    expect(spies.startRebuild).toHaveBeenCalledWith({ force: true });
+    expect(spies.saveCredential).not.toHaveBeenCalled();
+
+    // 3) Unblurred queryInstruction -> sub-tab switch to Traces flushes it without saving key
+    const instrInput = embCard.querySelector<HTMLTextAreaElement>(
+      'textarea[data-embedding-field="queryInstruction"]',
+    )!;
+    instrInput.value = 'Retrieve foreshadowing clues';
+    instrInput.dispatchEvent(new Event('input'));
+    await nextTick();
+
+    el.querySelector<HTMLButtonElement>('[data-recall-tab="traces"]')!.click();
+    await nextTick();
+
+    expect(port.settings.embedding.queryInstruction).toBe('Retrieve foreshadowing clues');
+    expect(spies.saveCredential).not.toHaveBeenCalled();
+  });
+});
+
+describe('v0.3.2 P1-9, P2-2, P2-3 known-model guardrails, query-side test & Unicode code points', () => {
+  it('shows non-blocking warnings for invalid dimensions and oversized batchSize on known embedding profiles', async () => {
+    const { port } = makeMockRecallUi();
+    const { el } = mountWithRecall(RecallConsole, { recallUi: port }, port);
+
+    const embCard = el.querySelector<HTMLElement>('[data-service="embedding"]')!;
+    // Default qwen3.7-text-embedding-flash with 1024 dim & batchSize 16 -> no warnings
+    expect(embCard.querySelector('.ttpr-recall-dim-warn')).toBeNull();
+    expect(embCard.querySelector('.ttpr-recall-batch-warn')).toBeNull();
+
+    const dimInput = embCard.querySelector<HTMLInputElement>(
+      'input[data-embedding-field="dimensions"]',
+    )!;
+    dimInput.value = '1536';
+    dimInput.dispatchEvent(new Event('input'));
+
+    const batchInput = embCard.querySelector<HTMLInputElement>(
+      'input[data-embedding-field="batchSize"]',
+    )!;
+    batchInput.value = '32';
+    batchInput.dispatchEvent(new Event('input'));
+    await nextTick();
+
+    const dimWarn = embCard.querySelector('.ttpr-recall-dim-warn')!;
+    const batchWarn = embCard.querySelector('.ttpr-recall-batch-warn')!;
+    expect(dimWarn).toBeTruthy();
+    expect(dimWarn.textContent).toContain('256/512/768/1024');
+    expect(batchWarn).toBeTruthy();
+    expect(batchWarn.textContent).toContain('20');
+
+    // Setting valid values clears warnings
+    dimInput.value = '512';
+    dimInput.dispatchEvent(new Event('input'));
+    batchInput.value = '20';
+    batchInput.dispatchEvent(new Event('input'));
+    await nextTick();
+    expect(embCard.querySelector('.ttpr-recall-dim-warn')).toBeNull();
+    expect(embCard.querySelector('.ttpr-recall-batch-warn')).toBeNull();
+  });
+
+  it('passes queryInstruction & batchSize to testModel and renders testedWithInstruction and errorCode', async () => {
+    const testModel = vi.fn<RecallUiPort['testModel']>(async (service) => {
+      if (service === 'embedding') {
+        return {
+          ok: true,
+          service: 'embedding',
+          latencyMs: 95,
+          resolvedUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1/embeddings',
+          dimensions: 1024,
+          testedWithInstruction: true,
+        };
+      }
+      return {
+        ok: false,
+        service: 'rerank',
+        latencyMs: 64,
+        resolvedUrl: 'https://api.siliconflow.cn/v1/rerank',
+        errorCode: 'http-429',
+        errorMessage: 'Rate limited',
+      };
+    });
+
+    const { port } = makeMockRecallUi({ testModel });
+    const { el } = mountWithRecall(RecallConsole, { recallUi: port }, port);
+
+    const embCard = el.querySelector<HTMLElement>('[data-service="embedding"]')!;
+    const instrTextarea = embCard.querySelector<HTMLTextAreaElement>(
+      'textarea[data-embedding-field="queryInstruction"]',
+    )!;
+    instrTextarea.value = 'Retrieve story lore';
+    instrTextarea.dispatchEvent(new Event('input'));
+    await nextTick();
+
+    embCard.querySelector<HTMLButtonElement>('.ttpr-recall-test-btn')!.click();
+    await new Promise((r) => setTimeout(r, 0));
+    await nextTick();
+
+    expect(testModel).toHaveBeenCalledWith(
+      'embedding',
+      expect.objectContaining({
+        batchSize: 16,
+        queryInstruction: 'Retrieve story lore',
+      }),
+    );
+    expect(embCard.querySelector('.ttpr-recall-test-instruction-badge')?.textContent).toContain(
+      enMessages['recall.testWithInstruction'],
+    );
+
+    const rrCard = el.querySelector<HTMLElement>('[data-service="rerank"]')!;
+    rrCard.querySelector<HTMLButtonElement>('.ttpr-recall-test-btn')!.click();
+    await new Promise((r) => setTimeout(r, 0));
+    await nextTick();
+
+    expect(rrCard.querySelector('.ttpr-recall-test-error-code')?.textContent).toContain('http-429');
+  });
+
+  it('counts and truncates queryInstruction by Unicode code points (Array.from), not UTF-16 code units', async () => {
+    const { port } = makeMockRecallUi();
+    const { el } = mountWithRecall(RecallConsole, { recallUi: port }, port);
+
+    const embCard = el.querySelector<HTMLElement>('[data-service="embedding"]')!;
+    const instrTextarea = embCard.querySelector<HTMLTextAreaElement>(
+      'textarea[data-embedding-field="queryInstruction"]',
+    )!;
+    expect(instrTextarea.getAttribute('maxlength')).toBeNull();
+
+    // 500 astral emoji = 500 Unicode code points (1000 UTF-16 code units)
+    const exactly500Emoji = '😀'.repeat(500);
+    expect(exactly500Emoji.length).toBe(1000);
+    instrTextarea.value = exactly500Emoji;
+    instrTextarea.dispatchEvent(new Event('input'));
+    await nextTick();
+
+    const counter = embCard.querySelector<HTMLElement>('.ttpr-recall-char-count')!;
+    expect(counter.textContent).toContain('500 / 500');
+    expect(counter.classList.contains('is-over')).toBe(false);
+    expect(embCard.querySelector('.ttpr-recall-instruction-over-warn')).toBeNull();
+
+    instrTextarea.dispatchEvent(new Event('change'));
+    await nextTick();
+    expect(Array.from(port.settings.embedding.queryInstruction ?? '').length).toBe(500);
+
+    // 505 astral emoji -> shows over-limit warning and truncates cleanly to 500 full emoji
+    const over505Emoji = '😀'.repeat(505);
+    instrTextarea.value = over505Emoji;
+    instrTextarea.dispatchEvent(new Event('input'));
+    await nextTick();
+    expect(counter.textContent).toContain('505 / 500');
+    expect(counter.classList.contains('is-over')).toBe(true);
+    expect(embCard.querySelector('.ttpr-recall-instruction-over-warn')).toBeTruthy();
+
+    instrTextarea.dispatchEvent(new Event('change'));
+    await nextTick();
+    const saved = port.settings.embedding.queryInstruction ?? '';
+    expect(Array.from(saved).length).toBe(500);
+    expect(saved).toBe(exactly500Emoji);
+  });
+});
+
+describe('v0.3.2 P2-4 Trace scope switcher & RecallHitCard key isolation', () => {
+  it('switches trace scope, updates clear label, calls clearTraces(scope), and never leaks expanded hit state across traces', async () => {
+    const sharedHit: RecallHit = {
+      lineNo: 14,
+      ordinal: 12,
+      text: 'Shared line summary text for trace isolation check.',
+      matchedQueries: [0],
+      scores: [{ queryIndex: 0, cosine: 0.85, rrf: 0.03, finalRank: 1 }],
+      contextBefore: [],
+      contextAfter: [],
+    };
+
+    const traceA: RecallTrace = {
+      id: 'tr-alpha',
+      at: Date.UTC(2026, 0, 1, 13, 0, 0),
+      kind: 'pull',
+      status: 'ok',
+      stableChatId: 'chat-demo-1',
+      queries: ['query alpha'],
+      timings: { readMs: 2, embeddingMs: 10, bm25Ms: 1, rerankMs: 0, totalMs: 13 },
+      cacheHits: 10,
+      embeddedCount: 0,
+      hits: [sharedHit],
+      reasons: [],
+    };
+
+    const traceB: RecallTrace = {
+      id: 'tr-beta',
+      at: Date.UTC(2026, 0, 1, 12, 0, 0),
+      kind: 'pull',
+      status: 'ok',
+      stableChatId: 'chat-demo-1',
+      queries: ['query beta'],
+      timings: { readMs: 2, embeddingMs: 10, bm25Ms: 1, rerankMs: 0, totalMs: 13 },
+      cacheHits: 10,
+      embeddedCount: 0,
+      hits: [{ ...sharedHit, text: 'Trace Beta private summary text.' }],
+      reasons: [],
+    };
+
+    const { port, spies } = makeMockRecallUi({
+      traces: [traceA, traceB],
+      traceScope: 'current-chat',
+    });
+    const { el } = mountWithRecall(RecallConsole, { recallUi: port }, port);
+
+    el.querySelector<HTMLButtonElement>('[data-recall-tab="traces"]')!.click();
+    await nextTick();
+
+    // Initially on Trace A (newest) -> expand hit card
+    const detail = el.querySelector<HTMLElement>('.ttpr-recall-trace-detail-pane')!;
+    expect(detail.textContent).not.toContain('Shared line summary text');
+    detail.querySelector<HTMLButtonElement>('.ttpr-recall-hit-toggle')!.click();
+    await nextTick();
+    expect(detail.textContent).toContain('Shared line summary text');
+
+    // Select Trace B (same lineNo=14, ordinal=12) -> hit card MUST start collapsed!
+    const rows = el.querySelectorAll<HTMLButtonElement>('.ttpr-recall-trace-row');
+    expect(rows.length).toBe(2);
+    rows[1].click();
+    await nextTick();
+    expect(detail.textContent).not.toContain('Trace Beta private summary text.');
+
+    // Scope toggle & clear button labels
+    const clearBtn = el.querySelector<HTMLButtonElement>('.ttpr-recall-clear-traces-btn')!;
+    expect(clearBtn.textContent).toContain(enMessages['recall.tracesClearCurrentChat']);
+
+    const allScopeBtn = el.querySelector<HTMLButtonElement>('[data-trace-scope="all"]')!;
+    allScopeBtn.click();
+    await nextTick();
+    expect(spies.setTraceScope).toHaveBeenCalledWith('all');
+    expect(clearBtn.textContent).toContain(enMessages['recall.tracesClearAll']);
+
+    clearBtn.click();
+    await nextTick();
+    expect(spies.clearTraces).toHaveBeenCalledWith('all');
+
+    // Switch back to current-chat and verify clearTraces('current-chat')
+    port.traces.value = [traceA];
+    el.querySelector<HTMLButtonElement>('[data-trace-scope="current-chat"]')!.click();
+    await nextTick();
+    expect(spies.setTraceScope).toHaveBeenCalledWith('current-chat');
+    expect(clearBtn.textContent).toContain(enMessages['recall.tracesClearCurrentChat']);
+    clearBtn.click();
+    await nextTick();
+    expect(spies.clearTraces).toHaveBeenCalledWith('current-chat');
+  });
+});
+
+describe('v0.3.2 P2-5 Sandbox draft persistence across tabs & bound result snapshot', () => {
+  it('preserves Sandbox input drafts across Settings/Traces tab switches and binds executed appliedParams snapshot', async () => {
+    const mockResult: RecallResult = {
+      hits: [
+        {
+          lineNo: 21,
+          ordinal: 21,
+          text: 'Secret vault opened during the winter solstice.',
+          matchedQueries: [0],
+          scores: [{ queryIndex: 0, cosine: 0.9, rrf: 0.032, rerank: 0.91, finalRank: 1 }],
+          contextBefore: [],
+          contextAfter: [],
+        },
+      ],
+      partial: false,
+      reasons: [],
+      traceId: 'tr-sb-snapshot',
+      trace: {
+        id: 'tr-sb-snapshot',
+        at: Date.now(),
+        kind: 'sandbox',
+        status: 'ok',
+        stableChatId: 'chat-demo-1',
+        queries: ['winter solstice vault'],
+        timings: { readMs: 4, embeddingMs: 25, bm25Ms: 2, rerankMs: 30, totalMs: 61 },
+        cacheHits: 40,
+        embeddedCount: 0,
+        hits: [],
+        reasons: [],
+      },
+      renderedText: '[L21] Secret vault opened during the winter solstice.',
+      appliedParams: {
+        topK: 7,
+        excludeRecentLines: 15,
+        contextLines: 2,
+        maxTotalHits: 12,
+        maxTotalChars: 4000,
+        rerankEnabled: true,
+        rerankThreshold: 0.4,
+        filePath: 'persist/custom.md',
+      },
+    };
+
+    const { port } = makeMockRecallUi({
+      runSandboxSearch: async () => {
+        port.sandboxResult.value = mockResult;
+        return mockResult;
+      },
+    });
+    const { el } = mountWithRecall(RecallConsole, { recallUi: port }, port);
+
+    // Go to Sandbox and enter drafts
+    el.querySelector<HTMLButtonElement>('[data-recall-tab="sandbox"]')!.click();
+    await nextTick();
+
+    const textarea = el.querySelector<HTMLTextAreaElement>('.ttpr-recall-textarea')!;
+    const topKInput = el.querySelector<HTMLInputElement>('.ttpr-sandbox-topk')!;
+    const excludeInput = el.querySelector<HTMLInputElement>('.ttpr-sandbox-exclude')!;
+    const contextInput = el.querySelector<HTMLInputElement>('.ttpr-sandbox-context')!;
+    const thresholdInput = el.querySelector<HTMLInputElement>('.ttpr-sandbox-threshold')!;
+    const filePathInput = el.querySelector<HTMLInputElement>('.ttpr-sandbox-filepath')!;
+
+    textarea.value = 'winter solstice vault';
+    textarea.dispatchEvent(new Event('input'));
+    topKInput.value = '7';
+    topKInput.dispatchEvent(new Event('input'));
+    excludeInput.value = '15';
+    excludeInput.dispatchEvent(new Event('input'));
+    contextInput.value = '2';
+    contextInput.dispatchEvent(new Event('input'));
+    thresholdInput.value = '0.4';
+    thresholdInput.dispatchEvent(new Event('input'));
+    filePathInput.value = 'persist/custom.md';
+    filePathInput.dispatchEvent(new Event('input'));
+    await nextTick();
+
+    // Run search
+    el.querySelector<HTMLButtonElement>('.ttpr-sandbox-run-btn')!.click();
+    await nextTick();
+    await Promise.resolve();
+    await nextTick();
+
+    // Executed snapshot displays appliedParams
+    const appliedBox = el.querySelector<HTMLElement>('.ttpr-sandbox-applied-params')!;
+    expect(appliedBox).toBeTruthy();
+    expect(appliedBox.textContent).toContain('topK 7');
+    expect(appliedBox.textContent).toContain('Exclude 15');
+    expect(appliedBox.textContent).toContain('Context ±2');
+    expect(appliedBox.textContent).toContain('Max hits 12');
+    expect(appliedBox.textContent).toContain('0.4');
+    expect(appliedBox.textContent).toContain('persist/custom.md');
+
+    // Editing inputs AFTER run does NOT alter displayed executed parameter snapshot
+    topKInput.value = '19';
+    topKInput.dispatchEvent(new Event('input'));
+    thresholdInput.value = '0.95';
+    thresholdInput.dispatchEvent(new Event('input'));
+    textarea.value = 'edited query after run';
+    textarea.dispatchEvent(new Event('input'));
+    await nextTick();
+
+    expect(appliedBox.textContent).toContain('topK 7');
+    expect(appliedBox.textContent).toContain('0.4');
+    expect(appliedBox.textContent).not.toContain('topK 19');
+
+    // Switch to Settings, then Traces, then back to Sandbox -> ALL edited drafts remain intact!
+    el.querySelector<HTMLButtonElement>('[data-recall-tab="settings"]')!.click();
+    await nextTick();
+    el.querySelector<HTMLButtonElement>('[data-recall-tab="traces"]')!.click();
+    await nextTick();
+    el.querySelector<HTMLButtonElement>('[data-recall-tab="sandbox"]')!.click();
+    await nextTick();
+
+    expect(el.querySelector<HTMLTextAreaElement>('.ttpr-recall-textarea')!.value).toBe(
+      'edited query after run',
+    );
+    expect(el.querySelector<HTMLInputElement>('.ttpr-sandbox-topk')!.value).toBe('19');
+    expect(el.querySelector<HTMLInputElement>('.ttpr-sandbox-exclude')!.value).toBe('15');
+    expect(el.querySelector<HTMLInputElement>('.ttpr-sandbox-context')!.value).toBe('2');
+    expect(el.querySelector<HTMLInputElement>('.ttpr-sandbox-threshold')!.value).toBe('0.95');
+    expect(el.querySelector<HTMLInputElement>('.ttpr-sandbox-filepath')!.value).toBe(
+      'persist/custom.md',
+    );
+    // N04 alignment: rendered output section clarifies timeline renderedText is sole payload
+    expect(el.querySelector('.ttpr-sandbox-rendered-hint')?.textContent).toContain(
+      enMessages['recall.sandboxRenderedHint'],
+    );
+  });
+});
+
+describe('v0.3.2 Addendum (N05, N21, N22, N25) regressions', () => {
+  it('N05: stale async numeric save callback never clobbers newer user typing', async () => {
+    let resolveFirstSave!: () => void;
+    const firstSavePromise = new Promise<void>((resolve) => {
+      resolveFirstSave = resolve;
+    });
+    let saveCount = 0;
+
+    const { port } = makeMockRecallUi();
+    port.updateSettings = vi.fn(async (patch: Partial<RecallSettings>) => {
+      saveCount += 1;
+      if (saveCount === 1) {
+        await firstSavePromise;
+      }
+      Object.assign(port.settings, patch);
+    });
+
+    const { el } = mountWithRecall(RecallConsole, { recallUi: port }, port);
+    const topKInput = el.querySelector<HTMLInputElement>('input[data-push-field="topK"]')!;
+
+    // User enters 8 and blurs -> first async save starts and stays in-flight
+    topKInput.value = '8';
+    topKInput.dispatchEvent(new Event('input'));
+    topKInput.dispatchEvent(new Event('change'));
+    await nextTick();
+    expect(saveCount).toBe(1);
+
+    // Before first save resolves, user types newer value 15 (still unblurred)
+    topKInput.value = '15';
+    topKInput.dispatchEvent(new Event('input'));
+    await nextTick();
+
+    // First slow save now completes with 8 -> MUST NOT clobber input holding 15!
+    resolveFirstSave();
+    await new Promise((r) => setTimeout(r, 0));
+    await nextTick();
+    expect(topKInput.value).toBe('15');
+    expect(port.settings.push.topK).toBe(8);
+
+    // Committing 15 saves and syncs cleanly
+    topKInput.dispatchEvent(new Event('change'));
+    await new Promise((r) => setTimeout(r, 0));
+    await nextTick();
+    expect(port.settings.push.topK).toBe(15);
+    expect(topKInput.value).toBe('15');
+  });
+
+  it('N21: invalidates stale connection test result immediately on config or API key changes', async () => {
+    const { port } = makeMockRecallUi({
+      embeddingCredential: {
+        configured: true,
+        storage: 'extension-store',
+        maskedPreview: 'sk-***4444',
+      },
+    });
+    const { el } = mountWithRecall(RecallConsole, { recallUi: port }, port);
+
+    const embCard = el.querySelector<HTMLElement>('[data-service="embedding"]')!;
+    const testBtn = embCard.querySelector<HTMLButtonElement>('.ttpr-recall-test-btn')!;
+
+    // Run connection test -> green result appears
+    testBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    await nextTick();
+    expect(embCard.querySelector('.ttpr-recall-test-result.is-ok')).toBeTruthy();
+
+    // Editing model ID immediately clears stale green result
+    const modelInput = embCard.querySelector<HTMLInputElement>(
+      'input[data-model-field="embedding-model"]',
+    )!;
+    modelInput.value = 'text-embedding-v4';
+    modelInput.dispatchEvent(new Event('input'));
+    await nextTick();
+    expect(embCard.querySelector('.ttpr-recall-test-result')).toBeNull();
+
+    // Test again -> green result appears, then clearing API key clears it immediately
+    testBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    await nextTick();
+    expect(embCard.querySelector('.ttpr-recall-test-result.is-ok')).toBeTruthy();
+
+    embCard.querySelector<HTMLButtonElement>('.ttpr-recall-clear-key-btn')!.click();
+    await new Promise((r) => setTimeout(r, 0));
+    await nextTick();
+    expect(embCard.querySelector('.ttpr-recall-test-result')).toBeNull();
+  });
+
+  it('N22: warns inline when >6 Sandbox queries are entered instead of silently dropping #7+', async () => {
+    const { port } = makeMockRecallUi();
+    const { el } = mountWithRecall(RecallConsole, { recallUi: port }, port);
+
+    el.querySelector<HTMLButtonElement>('[data-recall-tab="sandbox"]')!.click();
+    await nextTick();
+
+    const textarea = el.querySelector<HTMLTextAreaElement>('.ttpr-recall-textarea')!;
+    textarea.value = 'q1\nq2\nq3\nq4\nq5\nq6';
+    textarea.dispatchEvent(new Event('input'));
+    await nextTick();
+
+    expect(el.querySelector('.ttpr-sandbox-query-count')?.textContent).toContain('6/6');
+    expect(el.querySelector('.ttpr-sandbox-query-limit-warn')).toBeNull();
+
+    // Adding 2 more queries shows 8/6 and explicit warning about 2 ignored queries
+    textarea.value = 'q1\nq2\nq3\nq4\nq5\nq6\nq7\nq8';
+    textarea.dispatchEvent(new Event('input'));
+    await nextTick();
+
+    const countPill = el.querySelector<HTMLElement>('.ttpr-sandbox-query-count')!;
+    expect(countPill.textContent).toContain('8/6');
+    expect(countPill.classList.contains('is-over')).toBe(true);
+    const warn = el.querySelector<HTMLElement>('.ttpr-sandbox-query-limit-warn')!;
+    expect(warn).toBeTruthy();
+    expect(warn.textContent).toContain('8');
+    expect(warn.textContent).toContain('2');
+  });
+
+  it('N25: localizes window line count and known recall reason codes in zh-Hans and falls back for unknown codes', async () => {
+    const windowTrace: RecallTrace = {
+      id: 'tr-win-zh',
+      at: Date.UTC(2026, 0, 1, 14, 0, 0),
+      kind: 'window',
+      status: 'partial',
+      stableChatId: 'chat-demo-1',
+      windowRange: { from: 1, to: 30, totalLines: 100, returnedLines: 30 },
+      queries: [],
+      timings: { readMs: 2, embeddingMs: 0, bm25Ms: 0, rerankMs: 0, totalMs: 2 },
+      cacheHits: 0,
+      embeddedCount: 0,
+      hits: [],
+      reasons: ['events-truncated', 'late-prewarm', 'custom-unmapped-reason'],
+    };
+
+    const { port } = makeMockRecallUi({ traces: [windowTrace] });
+    const { el } = mountWithRecall(RecallConsole, { recallUi: port }, port, 'zh-CN');
+
+    el.querySelector<HTMLButtonElement>('[data-recall-tab="traces"]')!.click();
+    await nextTick();
+
+    // Hardcoded '30 lines' replaced with localized zh-Hans '30 行'
+    const rowFoot = el.querySelector<HTMLElement>('.ttpr-recall-trace-row-foot')!;
+    expect(rowFoot.textContent).toContain('30 行');
+    expect(rowFoot.textContent).not.toContain('30 lines');
+
+    // Known reason codes map to localized zh-Hans labels; unknown codes fall back cleanly
+    const detail = el.querySelector<HTMLElement>('.ttpr-recall-trace-detail-pane')!;
+    expect(detail.textContent).toContain(zhHansMessages['recall.reason.events-truncated']);
+    expect(detail.textContent).toContain(zhHansMessages['recall.reason.late-prewarm']);
+    expect(detail.textContent).toContain('custom-unmapped-reason');
   });
 });

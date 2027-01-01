@@ -2,8 +2,11 @@ export class RecallError extends Error {
   constructor(readonly code: string) { super(code); }
 }
 
-export function reasonOf(error: unknown, fallback: string) {
-  return error instanceof RecallError ? error.code : fallback;
+export function reasonOf(error: unknown, fallback = 'model-request-failed') {
+  if (error instanceof RecallError) return error.code;
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && /^(?:http-\d{3}|network-error|timeout|aborted|proxy-blocked|invalid-endpoint|missing-credential|invalid-response)$/.test(code)
+    ? code : fallback;
 }
 
 export interface Budget {

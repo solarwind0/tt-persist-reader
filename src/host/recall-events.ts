@@ -3,6 +3,7 @@ import type {
   GenerationFrame,
   GenerationType,
   RecallRuntime,
+  RecallSettings,
 } from '../recall/contracts';
 import { clonePlainFrozenExtra, getRecallSingletonBridge } from './recall-macros';
 import { extractCommittedTopLevelAgent } from './recall-source';
@@ -17,6 +18,7 @@ function readSillyTavernContext(): SillyTavernContext | null {
 }
 
 export const GENERATE_INTERCEPTOR_NAME = 'ttPersistReaderRecallInterceptor';
+export const WINDOW_ONLY_PREWARM_BUDGET_MS = 1500;
 
 const SUPPORTED_GENERATION_TYPES = new Set<GenerationType>(['normal', 'regenerate', 'swipe']);
 const DEFAULT_USER_MESSAGE_CAP = 2000;
@@ -33,6 +35,20 @@ let frameCounter = 0;
 function nextFrameId(): string {
   frameCounter += 1;
   return `gen_${Date.now()}_${frameCounter}`;
+}
+
+function needsGenerationPrewarm(settings: RecallSettings): boolean {
+  return Boolean(settings.enabled && (settings.window.enabled || settings.push.enabled));
+}
+
+function computePrewarmBudgetMs(settings: RecallSettings): number {
+  if (settings.push.enabled) {
+    return Math.max(500, settings.push.timeoutMs || 4000);
+  }
+  return Math.min(
+    WINDOW_ONLY_PREWARM_BUDGET_MS,
+    Math.max(500, settings.push.timeoutMs || WINDOW_ONLY_PREWARM_BUDGET_MS),
+  );
 }
 
 export function normalizeGenerationType(raw: unknown): GenerationType {
@@ -156,7 +172,17 @@ export function attachRecallEvents(options: AttachRecallEventsOptions): RecallEv
   const bridge = getRecallSingletonBridge();
 
   let activeEntry: ActiveGenerationEntry | null = null;
+  let nestedIgnoredGenerations = 0;
   let disposed = false;
+
+  function isRealGenerationEntry(entry: ActiveGenerationEntry | null): boolean {
+    if (!entry) return false;
+    return (
+      !entry.frame.dryRun &&
+      !entry.frame.agentResume &&
+      SUPPORTED_GENERATION_TYPES.has(entry.frame.type)
+    );
+  }
 
   function clearFrozenIfCurrent(entry: ActiveGenerationEntry | null): void {
     if (!entry || activeEntry === entry) {
@@ -169,6 +195,7 @@ export function attachRecallEvents(options: AttachRecallEventsOptions): RecallEv
       activeEntry.controller.abort();
       activeEntry = null;
     }
+    nestedIgnoredGenerations = 0;
     bridge.setFrozenExtra(null);
   }
 
@@ -179,6 +206,10 @@ export function attachRecallEvents(options: AttachRecallEventsOptions): RecallEv
   ): ActiveGenerationEntry {
     abortActiveGeneration();
 
+    const settings = runtime.getSettings();
+    // Capture prewarm deadline right at generation event entry BEFORE async host reads
+    const prewarmDeadline = performance.now() + computePrewarmBudgetMs(settings);
+
     const ctx = getCtx();
     const type = normalizeGenerationType(rawType);
     const dryRun = Boolean(rawDryRun) || Boolean(genOptions?.dryRun);
@@ -186,7 +217,6 @@ export function attachRecallEvents(options: AttachRecallEventsOptions): RecallEv
     const tail = capturePreGenerationTail(ctx?.chat);
     const controller = new AbortController();
 
-    const settings = runtime.getSettings();
     const maxUserChars = Math.max(settings.push.userMaxChars || 400, DEFAULT_USER_MESSAGE_CAP);
     const initialUserMessage = extractLatestUserMessage(ctx?.chat, maxUserChars);
 
@@ -203,10 +233,11 @@ export function attachRecallEvents(options: AttachRecallEventsOptions): RecallEv
       originalLastRunId: tail.originalLastRunId,
       originalLastStateId: tail.originalLastStateId,
       latestUserMessage: initialUserMessage,
+      prewarmDeadline,
     };
 
     const canPotentiallyBeEligible =
-      settings.enabled &&
+      needsGenerationPrewarm(settings) &&
       !dryRun &&
       !agentResume &&
       SUPPORTED_GENERATION_TYPES.has(type) &&
@@ -237,7 +268,7 @@ export function attachRecallEvents(options: AttachRecallEventsOptions): RecallEv
 
       const latestSettings = runtime.getSettings();
       frame.eligible = Boolean(
-        latestSettings.enabled &&
+        needsGenerationPrewarm(latestSettings) &&
         agentEnabled &&
         !isGroup &&
         stableChatId.length > 0 &&
@@ -297,10 +328,30 @@ export function attachRecallEvents(options: AttachRecallEventsOptions): RecallEv
   ): Promise<void> => {
     if (disposed) return;
 
+    const settings = runtime.getSettings();
+    if (!needsGenerationPrewarm(settings)) {
+      if (!isRealGenerationEntry(activeEntry)) {
+        clearFrozenIfCurrent(activeEntry);
+      }
+      return;
+    }
+
+    // Nested dryRun/quiet/ineligible generation running over an active real generation: leave real recall intact
+    if (nestedIgnoredGenerations > 0) {
+      return;
+    }
+
+    const normalizedType = normalizeGenerationType(type);
+    if (!SUPPORTED_GENERATION_TYPES.has(normalizedType)) {
+      if (!isRealGenerationEntry(activeEntry)) {
+        clearFrozenIfCurrent(activeEntry);
+      }
+      return;
+    }
+
     const ctx = getCtx();
     // Extract latestUserMessage strictly from raw getContext().chat (fallback to arg only if ctx.chat unavailable; never #send_textarea)
     const rawChat = Array.isArray(ctx?.chat) ? ctx.chat : Array.isArray(chatArg) ? chatArg : [];
-    const settings = runtime.getSettings();
     const maxUserChars = Math.max(settings.push.userMaxChars || 400, DEFAULT_USER_MESSAGE_CAP);
     const latestUserMessage = extractLatestUserMessage(rawChat, maxUserChars);
 
@@ -310,7 +361,11 @@ export function attachRecallEvents(options: AttachRecallEventsOptions): RecallEv
     }
     entry.frame.latestUserMessage = latestUserMessage;
 
-    if (entry.frame.dryRun || entry.frame.agentResume) {
+    if (
+      entry.frame.dryRun ||
+      entry.frame.agentResume ||
+      !SUPPORTED_GENERATION_TYPES.has(entry.frame.type)
+    ) {
       clearFrozenIfCurrent(entry);
       return;
     }
@@ -325,6 +380,29 @@ export function attachRecallEvents(options: AttachRecallEventsOptions): RecallEv
     host.subscribeRecallEvents?.({
       onGenerationStarted: async (type, genOptions, dryRun) => {
         if (disposed) return;
+        // Pull-only / disabled bypass: zero async prewarm overhead
+        if (!needsGenerationPrewarm(runtime.getSettings())) {
+          abortActiveGeneration();
+          return;
+        }
+        const normalizedType = normalizeGenerationType(type);
+        const isDryRun = Boolean(dryRun) || Boolean(genOptions?.dryRun);
+        const isAgentResume = Boolean(genOptions?.agentResume);
+        const incomingEligibleShape =
+          !isDryRun && !isAgentResume && SUPPORTED_GENERATION_TYPES.has(normalizedType);
+
+        if (!incomingEligibleShape) {
+          // NEVER abort an active real generation or wipe its frozen recall when a nested dryRun/quiet starts
+          if (isRealGenerationEntry(activeEntry)) {
+            nestedIgnoredGenerations += 1;
+            return;
+          }
+          // No active real generation: record ineligible entry so a subsequent generate_interceptor skips cleanly
+          const entry = createGenerationEntry(type, genOptions, dryRun);
+          await entry.readyPromise;
+          return;
+        }
+
         const entry = createGenerationEntry(type, genOptions, dryRun);
         await entry.readyPromise;
       },
@@ -333,6 +411,14 @@ export function attachRecallEvents(options: AttachRecallEventsOptions): RecallEv
       },
       onGenerateAfterData: async (_generateData, dryRun) => {
         if (disposed) return;
+        if (!needsGenerationPrewarm(runtime.getSettings())) {
+          bridge.setFrozenExtra(null);
+          return;
+        }
+        if (nestedIgnoredGenerations > 0) {
+          // Belongs to nested ineligible generation -> keep outer real generation's frozen recall intact
+          return;
+        }
         const entry = activeEntry;
         if (!entry) {
           if (dryRun) {
@@ -340,7 +426,19 @@ export function attachRecallEvents(options: AttachRecallEventsOptions): RecallEv
           }
           return;
         }
-        if (entry.frame.dryRun) {
+        if (dryRun) {
+          if (isRealGenerationEntry(entry)) {
+            // Standalone dryRun event during active real generation must not wipe real frozen recall
+            return;
+          }
+          clearFrozenIfCurrent(entry);
+          return;
+        }
+        if (
+          entry.frame.dryRun ||
+          entry.frame.agentResume ||
+          !SUPPORTED_GENERATION_TYPES.has(entry.frame.type)
+        ) {
           clearFrozenIfCurrent(entry);
           return;
         }
@@ -349,18 +447,29 @@ export function attachRecallEvents(options: AttachRecallEventsOptions): RecallEv
           await entry.prewarmPromise;
           return;
         }
-        // If generate_interceptor did not run and this is not a dry-run, run prewarm now
-        if (!dryRun) {
-          await startSingleFlightPrewarm(entry);
-        }
+        // Fallback: generate_interceptor did not run for this generation -> re-read fresh user message right now
+        const ctx = getCtx();
+        const settings = runtime.getSettings();
+        const maxUserChars = Math.max(settings.push.userMaxChars || 400, DEFAULT_USER_MESSAGE_CAP);
+        entry.frame.latestUserMessage = extractLatestUserMessage(ctx?.chat, maxUserChars);
+        entry.frame.latePrewarm = true;
+        await startSingleFlightPrewarm(entry);
       },
       onGenerationEnded: () => {
         if (disposed) return;
+        if (nestedIgnoredGenerations > 0) {
+          nestedIgnoredGenerations -= 1;
+          return;
+        }
         activeEntry = null;
         bridge.setFrozenExtra(null);
       },
       onGenerationStopped: () => {
         if (disposed) return;
+        if (nestedIgnoredGenerations > 0) {
+          nestedIgnoredGenerations -= 1;
+          return;
+        }
         abortActiveGeneration();
       },
       onChatChanged: () => {

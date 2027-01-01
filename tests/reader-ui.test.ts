@@ -1122,6 +1122,111 @@ describe('FileTree & FileTreeNode', () => {
       enMessages['reader.fileUnavailable'].replace('{path}', 'persist/gone.md'),
     );
   });
+
+  it('renders both directory and selectable file nodes with colliding paths using kind-qualified keys without Vue warnings', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { controller, raw } = makeController({
+      selectedFilePath: 'persist/memory',
+      fileTree: [
+        {
+          path: 'persist/memory',
+          name: 'memory',
+          kind: 'directory',
+          changedDescendants: 1,
+          children: [
+            {
+              path: 'persist/memory/a.md',
+              name: 'a.md',
+              kind: 'file',
+              children: [],
+              diffKind: 'added',
+              changedDescendants: 1,
+            },
+          ],
+        },
+        {
+          path: 'persist/memory',
+          name: 'memory',
+          kind: 'file',
+          children: [],
+          diffKind: 'deleted',
+          changedDescendants: 1,
+        },
+        {
+          path: 'persist/sub',
+          name: 'sub',
+          kind: 'directory',
+          changedDescendants: 2,
+          children: [
+            {
+              path: 'persist/sub/notes',
+              name: 'notes',
+              kind: 'directory',
+              changedDescendants: 1,
+              children: [
+                {
+                  path: 'persist/sub/notes/1.md',
+                  name: '1.md',
+                  kind: 'file',
+                  children: [],
+                  diffKind: 'deleted',
+                  changedDescendants: 1,
+                },
+              ],
+            },
+            {
+              path: 'persist/sub/notes',
+              name: 'notes',
+              kind: 'file',
+              children: [],
+              diffKind: 'added',
+              changedDescendants: 1,
+            },
+          ],
+        },
+      ],
+    });
+
+    const el = mountComponent(FileTree, { controller });
+    await nextTick();
+
+    // Zero duplicate-key Vue warnings for both top-level and nested collisions
+    const duplicateKeyWarnings = warnSpy.mock.calls.filter((args) =>
+      String(args[0]).includes('Duplicate keys'),
+    );
+    expect(duplicateKeyWarnings).toEqual([]);
+
+    const memoryDirRow = el.querySelector<HTMLButtonElement>('.ttpr-tree-row.is-dir[title="persist/memory"]');
+    const memoryFileRow = el.querySelector<HTMLButtonElement>('.ttpr-tree-row.is-file[title="persist/memory"]');
+    expect(memoryDirRow).toBeTruthy();
+    expect(memoryFileRow).toBeTruthy();
+
+    // Only the file row is highlighted as selected and marked deleted; the directory row is neither
+    expect(memoryFileRow!.classList.contains('is-selected')).toBe(true);
+    expect(memoryFileRow!.classList.contains('is-deleted')).toBe(true);
+    expect(memoryDirRow!.classList.contains('is-selected')).toBe(false);
+    expect(memoryDirRow!.classList.contains('is-deleted')).toBe(false);
+
+    // Clicking the directory row collapses its child without selecting or hiding the sibling file row
+    expect(el.querySelector('.ttpr-tree-row.is-file[title="persist/memory/a.md"]')).toBeTruthy();
+    memoryDirRow!.click();
+    await nextTick();
+    expect(raw.selectFile).not.toHaveBeenCalled();
+    expect(el.querySelector('.ttpr-tree-row.is-file[title="persist/memory/a.md"]')).toBeNull();
+    expect(el.querySelector('.ttpr-tree-row.is-file[title="persist/memory"]')).toBeTruthy();
+
+    // Clicking the colliding nested file row selects it cleanly
+    const nestedDirRow = el.querySelector<HTMLButtonElement>('.ttpr-tree-row.is-dir[title="persist/sub/notes"]');
+    const nestedFileRow = el.querySelector<HTMLButtonElement>('.ttpr-tree-row.is-file[title="persist/sub/notes"]');
+    expect(nestedDirRow).toBeTruthy();
+    expect(nestedFileRow).toBeTruthy();
+
+    nestedFileRow!.click();
+    await nextTick();
+    expect(raw.selectFile).toHaveBeenCalledWith('persist/sub/notes');
+    expect(nestedFileRow!.classList.contains('is-selected')).toBe(true);
+    expect(nestedDirRow!.classList.contains('is-selected')).toBe(false);
+  });
 });
 
 describe('VersionList', () => {

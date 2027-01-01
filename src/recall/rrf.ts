@@ -17,7 +17,10 @@ export function fuseRrf(
   const perLegLimit = Math.max(40, rerankLimit * 2);
   const results = new Map<string, FusedEntry>();
   function add(ranked: readonly RankedEntry[], kind: 'vector' | 'bm25') {
-    ranked.slice(0, perLegLimit).forEach(({ entry, score }, index) => {
+    const ordinals = new Set<number>();
+    for (const [index, { entry, score }] of ranked.entries()) {
+      ordinals.add(entry.ordinal);
+      if (ordinals.size > perLegLimit) break;
       const key = entry.ordinal + ':' + entry.chunkIndex;
       const item = results.get(key) ?? { entry, score: { queryIndex, rrf: 0, finalRank: 0 } };
       const rank = index + 1;
@@ -30,9 +33,15 @@ export function fuseRrf(
       }
       item.score.rrf += 1 / (60 + rank);
       results.set(key, item);
-    });
+    }
   }
   add(vector, 'vector');
   add(bm25, 'bm25');
-  return [...results.values()].sort((a, b) => b.score.rrf - a.score.rrf).slice(0, rerankLimit);
+  // Combine evidence for each chunk before choosing a single representative per line.
+  const best = new Map<number, FusedEntry>();
+  for (const item of results.values()) {
+    const prior = best.get(item.entry.ordinal);
+    if (!prior || item.score.rrf > prior.score.rrf) best.set(item.entry.ordinal, item);
+  }
+  return [...best.values()].sort((a, b) => b.score.rrf - a.score.rrf).slice(0, rerankLimit);
 }

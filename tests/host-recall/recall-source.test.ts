@@ -8,7 +8,7 @@ import type {
   RawChatMessage,
   ReadWorkspaceFileResult,
 } from '../../src/host/types';
-import { DEFAULT_RECALL_SETTINGS } from '../../src/recall';
+import { computeContentHash, DEFAULT_RECALL_SETTINGS } from '../../src/recall';
 import type { GenerationFrame, RecallExecution, RecallSettings } from '../../src/recall/contracts';
 
 function makeCommittedAssistant(
@@ -88,7 +88,7 @@ function createMockHost(config: {
         text,
         chars: text.length,
         words: text.split(/\s+/).filter(Boolean).length,
-        sha256: `sha:${runId}:${path}`,
+        sha256: computeContentHash(text),
       };
     },
   );
@@ -382,6 +382,7 @@ describe('recall-source: loadDocument (committed & running)', () => {
       makeUser('Turn 1'),
       makeCommittedAssistant('run-1', 'state-1', { status: 'committed', baseStateId: null }),
     ];
+    const summaryContent = 'Line one event\nLine two event\n';
     const eventsByRun: Record<string, AgentRunEvent[]> = {
       'run-1': [
         {
@@ -390,14 +391,21 @@ describe('recall-source: loadDocument (committed & running)', () => {
           payload: {
             stateId: 'state-1',
             baseStateId: null,
-            changes: [{ kind: 'added', path: 'persist/summaries.md', sha256: 'abc', bytes: 42 }],
+            changes: [
+              {
+                kind: 'added',
+                path: 'persist/summaries.md',
+                sha256: computeContentHash(summaryContent),
+                bytes: summaryContent.length,
+              },
+            ],
           },
         },
       ],
     };
     const filesByRun = {
       'run-1': {
-        'persist/summaries.md': 'Line one event\nLine two event\n',
+        'persist/summaries.md': summaryContent,
       },
     };
     const { host, readWorkspaceFile } = createMockHost({ messages, eventsByRun, filesByRun });
@@ -642,5 +650,370 @@ describe('recall-source: loadDocument (committed & running)', () => {
     expect(await adapter.loadDocument(exec, 'persist/nonexistent.md')).toBeNull();
     expect(readWorkspaceFile.mock.calls.length).toBe(callsBefore + 1); // only snapshot read, never nonexistent.md
     expect(readWorkspaceFile).not.toHaveBeenCalledWith('run-custom', 'persist/nonexistent.md');
+  });
+
+  it('paginates running events beyond 16 pages within deadline and marks incomplete on deadline or page error (P1-12)', async () => {
+    // 1. 20 pages (> old 16-page/8000-event cliff), last event creates persist/summaries.md
+    const totalEvents = 9_600;
+    const largeEvents: AgentRunEvent[] = Array.from({ length: totalEvents }, (_, i) => ({
+      seq: i + 1,
+      type: i === totalEvents - 1 ? 'workspace_file_written' : 'log',
+      payload: i === totalEvents - 1 ? { path: 'persist/summaries.md' } : undefined,
+    }));
+    const filesByRun = {
+      'run-big': {
+        'persist/summaries.md': 'Deep event line 1\nDeep event line 2\n',
+      },
+    };
+    const { host } = createMockHost({
+      eventsByRun: { 'run-big': largeEvents },
+      filesByRun,
+    });
+    // Ascending filter helper on mock host uses slice(-limit), override for ascending pagination
+    host.readRunEvents = vi.fn(async ({ runId, afterSeq = 0, limit = 500 }) => {
+      const filtered = (runId === 'run-big' ? largeEvents : [])
+        .filter((ev) => ev.seq > afterSeq)
+        .slice(0, limit);
+      return {
+        events: filtered,
+        minSeq: filtered[0]?.seq ?? null,
+        maxSeq: filtered.at(-1)?.seq ?? null,
+      };
+    });
+
+    const adapter = createRecallSourceAdapter({
+      host,
+      getSettings: () => DEFAULT_RECALL_SETTINGS,
+    });
+    const fullDoc = await adapter.loadDocument({
+      id: 'exec-big',
+      source: { kind: 'running', stableChatId: 'chat-alpha', runId: 'run-big', invocationId: 'inv-1' },
+      signal: new AbortController().signal,
+      deadline: performance.now() + 20_000,
+      configRevision: 1,
+      cacheEpoch: 0,
+    });
+    expect(fullDoc).not.toBeNull();
+    expect(fullDoc!.path).toBe('persist/summaries.md');
+    expect(fullDoc!.incomplete).toBeUndefined();
+    expect(fullDoc!.logicalLines).toHaveLength(2);
+
+    // 2. Page read error on page 2 KEEPS page 1 events and marks incompleteReason = 'events-read-failed'
+    const page1Events: AgentRunEvent[] = Array.from({ length: 500 }, (_, i) => ({
+      seq: i + 1,
+      type: i === 10 ? 'workspace_file_written' : 'log',
+      payload: i === 10 ? { path: 'persist/summaries.md' } : undefined,
+    }));
+    let callIdx = 0;
+    host.readRunEvents = vi.fn(async () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return { events: page1Events, minSeq: 1, maxSeq: 500 };
+      }
+      throw new Error('Event stream IPC failed');
+    });
+    const partialDoc = await adapter.loadDocument({
+      id: 'exec-err',
+      source: { kind: 'running', stableChatId: 'chat-alpha', runId: 'run-big', invocationId: 'inv-1' },
+      signal: new AbortController().signal,
+      deadline: performance.now() + 20_000,
+      configRevision: 1,
+      cacheEpoch: 0,
+    });
+    expect(partialDoc).not.toBeNull();
+    expect(partialDoc!.path).toBe('persist/summaries.md');
+    expect(partialDoc!.logicalLines).toHaveLength(2);
+    expect(partialDoc!.incomplete).toBe(true);
+    expect(partialDoc!.incompleteReason).toBe('events-read-failed');
+
+    // 3. Deadline reached before target file is seen -> returns minimal sentinel with events-truncated
+    host.readRunEvents = vi.fn(async () => ({ events: [], minSeq: null, maxSeq: null }));
+    const sentinelDoc = await adapter.loadDocument({
+      id: 'exec-deadline',
+      source: { kind: 'running', stableChatId: 'chat-alpha', runId: 'run-empty', invocationId: 'inv-1' },
+      signal: new AbortController().signal,
+      deadline: performance.now() - 1,
+      configRevision: 1,
+      cacheEpoch: 0,
+    });
+    expect(sentinelDoc).not.toBeNull();
+    expect(sentinelDoc!.entries).toEqual([]);
+    expect(sentinelDoc!.logicalLines).toEqual([]);
+    expect(sentinelDoc!.incomplete).toBe(true);
+    expect(sentinelDoc!.incompleteReason).toBe('events-truncated');
+  });
+
+  it('re-validates committed base strictly after delete, swipe switch, and /fix SHA-256 mismatch (N03)', async () => {
+    const originalText = 'Original summary line\n';
+    const fixedText = 'Fixed summary line after /fix\n';
+
+    // Case 1: Message deleted between resolveBase and loadDocument -> returns null (no synthetic fallback)
+    const deletedHost = createMockHost({
+      messages: [makeUser('Only user remains')],
+      eventsByRun: {
+        'run-gone': [
+          {
+            seq: 1,
+            type: 'persistent_changes_committed',
+            payload: {
+              stateId: 'state-gone',
+              baseStateId: null,
+              changes: [
+                { kind: 'added', path: 'persist/summaries.md', sha256: computeContentHash(originalText) },
+              ],
+            },
+          },
+        ],
+      },
+      filesByRun: { 'run-gone': { 'persist/summaries.md': originalText } },
+    });
+    const deletedAdapter = createRecallSourceAdapter({
+      host: deletedHost.host,
+      getSettings: () => DEFAULT_RECALL_SETTINGS,
+    });
+    const deletedRes = await deletedAdapter.loadDocument({
+      id: 'exec-deleted-msg',
+      source: {
+        kind: 'committed',
+        stableChatId: 'chat-alpha',
+        runId: 'run-gone',
+        stateId: 'state-gone',
+        messageIndex: 1,
+        swipeIndex: 0,
+      },
+      signal: new AbortController().signal,
+      deadline: performance.now() + 10_000,
+      configRevision: 1,
+      cacheEpoch: 0,
+    });
+    expect(deletedRes).toBeNull();
+    expect(deletedHost.readWorkspaceFile).not.toHaveBeenCalled();
+
+    // Case 2: Active swipe switched from 0 to 1 -> must NOT accept inactive swipe 0 from floor.swipes
+    const swipedMessages: RawChatMessage[] = [
+      makeUser('Turn 1'),
+      makeCommittedAssistant('run-sw1', 'state-sw1', {
+        status: 'committed',
+        swipeId: 1,
+        swipeInfo: [
+          {
+            extra: {
+              tauritavern: {
+                agent: {
+                  runId: 'run-sw0',
+                  persistStateId: 'state-sw0',
+                  persistStateStatus: 'committed',
+                },
+              },
+            },
+          },
+          {
+            extra: {
+              tauritavern: {
+                agent: {
+                  runId: 'run-sw1',
+                  persistStateId: 'state-sw1',
+                  persistStateStatus: 'committed',
+                },
+              },
+            },
+          },
+        ],
+      }),
+    ];
+    const swipedHost = createMockHost({
+      messages: swipedMessages,
+      eventsByRun: {
+        'run-sw0': [
+          {
+            seq: 1,
+            type: 'persistent_changes_committed',
+            payload: {
+              stateId: 'state-sw0',
+              baseStateId: null,
+              changes: [
+                { kind: 'added', path: 'persist/summaries.md', sha256: computeContentHash(originalText) },
+              ],
+            },
+          },
+        ],
+      },
+      filesByRun: { 'run-sw0': { 'persist/summaries.md': originalText } },
+    });
+    const swipedAdapter = createRecallSourceAdapter({
+      host: swipedHost.host,
+      getSettings: () => DEFAULT_RECALL_SETTINGS,
+    });
+    const inactiveSwipeDoc = await swipedAdapter.loadDocument({
+      id: 'exec-inactive-swipe',
+      source: {
+        kind: 'committed',
+        stableChatId: 'chat-alpha',
+        runId: 'run-sw0',
+        stateId: 'state-sw0',
+        messageIndex: 1,
+        swipeIndex: 0,
+      },
+      signal: new AbortController().signal,
+      deadline: performance.now() + 10_000,
+      configRevision: 1,
+      cacheEpoch: 0,
+    });
+    expect(inactiveSwipeDoc).toBeNull();
+    expect(swipedHost.readWorkspaceFile).not.toHaveBeenCalled();
+
+    // Case 3: Concurrent /fix mutates file content without updating stateId -> SHA-256 mismatch returns null safely
+    const mismatchHost = createMockHost({
+      messages: [makeUser('Turn 1'), makeCommittedAssistant('run-fix', 'state-v1')],
+      eventsByRun: {
+        'run-fix': [
+          {
+            seq: 1,
+            type: 'persistent_changes_committed',
+            payload: {
+              stateId: 'state-v1',
+              baseStateId: null,
+              changes: [
+                { kind: 'added', path: 'persist/summaries.md', sha256: computeContentHash(originalText) },
+              ],
+            },
+          },
+        ],
+      },
+      filesByRun: {
+        'run-fix': {
+          // File content changed under the hood so SHA-256 mismatches state-v1!
+          'persist/summaries.md': fixedText,
+        },
+      },
+    });
+    const mismatchAdapter = createRecallSourceAdapter({
+      host: mismatchHost.host,
+      getSettings: () => DEFAULT_RECALL_SETTINGS,
+    });
+    const mismatchDoc = await mismatchAdapter.loadDocument({
+      id: 'exec-sha-mismatch',
+      source: {
+        kind: 'committed',
+        stableChatId: 'chat-alpha',
+        runId: 'run-fix',
+        stateId: 'state-v1',
+        messageIndex: 1,
+        swipeIndex: 0,
+      },
+      signal: new AbortController().signal,
+      deadline: performance.now() + 10_000,
+      configRevision: 1,
+      cacheEpoch: 0,
+    });
+    expect(mismatchDoc).toBeNull();
+
+    // Case 4: Concurrent /fix advances stateId to state-v2 -> re-resolves once and tags doc with state-v2 (NOT state-v1)
+    const mutableMessages: RawChatMessage[] = [
+      makeUser('Turn 1'),
+      makeCommittedAssistant('run-fix2', 'state-v1'),
+    ];
+    let reads = 0;
+    const fixEvents: AgentRunEvent[] = [
+      {
+        seq: 1,
+        type: 'persistent_changes_committed',
+        payload: {
+          stateId: 'state-v1',
+          baseStateId: null,
+          changes: [
+            { kind: 'added', path: 'persist/summaries.md', sha256: computeContentHash(originalText) },
+          ],
+        },
+      },
+      {
+        seq: 2,
+        type: 'persistent_changes_committed',
+        payload: {
+          stateId: 'state-v2',
+          baseStateId: 'state-v1',
+          changes: [
+            { kind: 'modified', path: 'persist/summaries.md', sha256: computeContentHash(fixedText) },
+          ],
+        },
+      },
+    ];
+    const reResolveHost = createMockHost({
+      messages: mutableMessages,
+      eventsByRun: { 'run-fix2': fixEvents },
+      filesByRun: { 'run-fix2': { 'persist/summaries.md': fixedText } },
+    });
+    // First read sees state-v1 on message while file already reflects /fix; by re-resolve, message carries state-v2
+    const origReadTail = reResolveHost.host.readHistoryTail;
+    reResolveHost.host.readHistoryTail = vi.fn(async (handle, limit) => {
+      reads += 1;
+      if (reads >= 2) {
+        mutableMessages[1] = makeCommittedAssistant('run-fix2', 'state-v2');
+      }
+      return await origReadTail(handle, limit);
+    });
+    const reResolveAdapter = createRecallSourceAdapter({
+      host: reResolveHost.host,
+      getSettings: () => DEFAULT_RECALL_SETTINGS,
+    });
+    // Note: manifest for state-v1 has stateMismatch=true when state-v2 is in events; test with separate commit event arriving concurrently:
+    fixEvents.pop();
+    const origReadFile = reResolveHost.host.readWorkspaceFile;
+    reResolveHost.host.readWorkspaceFile = vi.fn(async (runId, path) => {
+      // Simulate /fix committing state-v2 right when workspace file is read
+      if (fixEvents.length === 1) {
+        fixEvents.push({
+          seq: 2,
+          type: 'persistent_changes_committed',
+          payload: {
+            stateId: 'state-v2',
+            baseStateId: null,
+            changes: [
+              { kind: 'modified', path: 'persist/summaries.md', sha256: computeContentHash(fixedText) },
+            ],
+          },
+        });
+      }
+      return await origReadFile(runId, path);
+    });
+
+    const reResolvedDoc = await reResolveAdapter.loadDocument({
+      id: 'exec-reresolve',
+      source: {
+        kind: 'committed',
+        stableChatId: 'chat-alpha',
+        runId: 'run-fix2',
+        stateId: 'state-v1',
+        messageIndex: 1,
+        swipeIndex: 0,
+      },
+      signal: new AbortController().signal,
+      deadline: performance.now() + 10_000,
+      configRevision: 1,
+      cacheEpoch: 0,
+    });
+    expect(reResolvedDoc).not.toBeNull();
+    expect(reResolvedDoc!.source.kind).toBe('committed');
+    if (reResolvedDoc!.source.kind === 'committed') {
+      expect(reResolvedDoc!.source.stateId).toBe('state-v2');
+    }
+    expect(reResolvedDoc!.logicalLines[0].text).toBe('Fixed summary line after /fix');
+  });
+
+  it('distinguishes base-scan-truncated when 800-message cap is reached without finding a committed base (P1-10)', async () => {
+    const messages: RawChatMessage[] = [
+      makeCommittedAssistant('run-old', 'state-old'),
+      ...Array.from({ length: 820 }, (_, i) => makeUser(`Message ${i}`)),
+    ];
+    const { host } = createMockHost({ messages });
+    const adapter = createRecallSourceAdapter({
+      host,
+      getSettings: () => DEFAULT_RECALL_SETTINGS,
+    });
+
+    const diag = await adapter.resolveCurrentChatBaseWithReason();
+    expect(diag.base).toBeNull();
+    expect(diag.reason).toBe('base-scan-truncated');
+    expect(adapter.getLastBaseScanReason()).toBe('base-scan-truncated');
   });
 });

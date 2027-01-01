@@ -1,9 +1,10 @@
 import { validateSummaryFilePath } from '../recall';
-import type {
-  RecallExecution,
-  RecallRequest,
-  RecallRuntime,
-  RunningSource,
+import {
+  RECALL_LIMITS,
+  type RecallExecution,
+  type RecallRequest,
+  type RecallRuntime,
+  type RunningSource,
 } from '../recall/contracts';
 import { getRecallSingletonBridge } from './recall-macros';
 import type { AgentToolExecutionContext, AgentToolsApi } from './types';
@@ -40,20 +41,21 @@ export const SEARCH_SUMMARIES_INPUT_SCHEMA = {
     },
     topK: {
       type: 'integer',
-      minimum: 1,
-      maximum: 10,
-      description: 'Maximum number of hits to return per query (1-10).',
+      minimum: RECALL_LIMITS.pullTopK.min,
+      maximum: RECALL_LIMITS.pullTopK.max,
+      description: `Maximum number of hits to return per query (${RECALL_LIMITS.pullTopK.min}-${RECALL_LIMITS.pullTopK.max}).`,
     },
     excludeRecentLines: {
       type: 'integer',
-      minimum: 0,
-      description: 'Number of most recent logical summary lines to exclude from search results.',
+      minimum: RECALL_LIMITS.excludeRecentLines.min,
+      maximum: RECALL_LIMITS.excludeRecentLines.max,
+      description: `Number of most recent logical summary lines to exclude from search results (${RECALL_LIMITS.excludeRecentLines.min}-${RECALL_LIMITS.excludeRecentLines.max}).`,
     },
     contextLines: {
       type: 'integer',
-      minimum: 0,
-      maximum: 3,
-      description: 'Number of neighboring summary lines to include before and after each hit (0-3).',
+      minimum: RECALL_LIMITS.contextLines.min,
+      maximum: RECALL_LIMITS.contextLines.max,
+      description: `Number of neighboring summary lines to include before and after each hit (${RECALL_LIMITS.contextLines.min}-${RECALL_LIMITS.contextLines.max}).`,
     },
     filePath: {
       type: 'string',
@@ -64,17 +66,17 @@ export const SEARCH_SUMMARIES_INPUT_SCHEMA = {
   },
 } as const;
 
+export interface SearchSummariesToolHitMeta {
+  lineNo: number;
+  ordinal: number;
+  matchedQueries: number[];
+}
+
 export interface SearchSummariesToolResponse {
   ok: boolean;
   filePath: string | null;
-  hits: Array<{
-    lineNo: number;
-    ordinal: number;
-    text: string;
-    matchedQueries: number[];
-    contextBefore: string[];
-    contextAfter: string[];
-  }>;
+  /** Lean hit metadata only — renderedText holds the single copy of summary + context text to avoid doubling tool payload size */
+  hits: SearchSummariesToolHitMeta[];
   partial: boolean;
   reasons: string[];
   renderedText: string;
@@ -140,7 +142,12 @@ export function validateSearchSummariesArgs(rawArgs: unknown): ValidateArgsResul
 
   let topK: number | undefined;
   if (obj.topK !== undefined) {
-    if (typeof obj.topK !== 'number' || !Number.isInteger(obj.topK) || obj.topK < 1 || obj.topK > 10) {
+    if (
+      typeof obj.topK !== 'number' ||
+      !Number.isInteger(obj.topK) ||
+      obj.topK < RECALL_LIMITS.pullTopK.min ||
+      obj.topK > RECALL_LIMITS.pullTopK.max
+    ) {
       return { ok: false, reason: 'invalid_top_k' };
     }
     topK = obj.topK;
@@ -151,7 +158,8 @@ export function validateSearchSummariesArgs(rawArgs: unknown): ValidateArgsResul
     if (
       typeof obj.excludeRecentLines !== 'number' ||
       !Number.isInteger(obj.excludeRecentLines) ||
-      obj.excludeRecentLines < 0
+      obj.excludeRecentLines < RECALL_LIMITS.excludeRecentLines.min ||
+      obj.excludeRecentLines > RECALL_LIMITS.excludeRecentLines.max
     ) {
       return { ok: false, reason: 'invalid_exclude_recent_lines' };
     }
@@ -163,8 +171,8 @@ export function validateSearchSummariesArgs(rawArgs: unknown): ValidateArgsResul
     if (
       typeof obj.contextLines !== 'number' ||
       !Number.isInteger(obj.contextLines) ||
-      obj.contextLines < 0 ||
-      obj.contextLines > 3
+      obj.contextLines < RECALL_LIMITS.contextLines.min ||
+      obj.contextLines > RECALL_LIMITS.contextLines.max
     ) {
       return { ok: false, reason: 'invalid_context_lines' };
     }
@@ -268,11 +276,16 @@ function createSearchToolExecutor(
         configRevision: runtime.getConfigRevision(),
         cacheEpoch: 0,
       };
+      const rawExclude = parsed.value.excludeRecentLines ?? settings.pull.excludeRecentLines;
+      const clampedExclude = Math.max(
+        RECALL_LIMITS.excludeRecentLines.min,
+        Math.min(RECALL_LIMITS.excludeRecentLines.max, rawExclude),
+      );
       const request: RecallRequest = {
         mode: 'pull',
         queries: parsed.value.queries,
         topK: parsed.value.topK ?? settings.pull.topK,
-        excludeRecentLines: parsed.value.excludeRecentLines ?? settings.pull.excludeRecentLines,
+        excludeRecentLines: clampedExclude,
         contextLines: parsed.value.contextLines ?? settings.pull.contextLines,
         maxTotalHits: settings.pull.maxTotalHits,
         maxTotalChars: settings.pull.maxTotalChars,
@@ -280,24 +293,32 @@ function createSearchToolExecutor(
       };
 
       const result = await runtime.search(request, execution);
+      const reasons = [
+        ...new Set([
+          ...(Array.isArray(result.reasons) ? result.reasons : []),
+          ...(Array.isArray(result.trace?.reasons) ? result.trace.reasons : []),
+        ]),
+      ];
+      const partial =
+        Boolean(result.partial) ||
+        reasons.includes('events-truncated') ||
+        reasons.includes('events-read-failed');
       const ok =
         result.trace.status === 'ok' ||
         result.trace.status === 'empty' ||
         result.trace.status === 'partial';
 
+      // N04: Return lean hit metadata only; renderedText is the single copy of summary + context text
       return {
         ok,
-        filePath: result.trace.filePath ?? null,
+        filePath: result.trace.filePath || null,
         hits: result.hits.map((hit) => ({
           lineNo: hit.lineNo,
           ordinal: hit.ordinal,
-          text: hit.text,
           matchedQueries: [...hit.matchedQueries],
-          contextBefore: [...hit.contextBefore],
-          contextAfter: [...hit.contextAfter],
         })),
-        partial: Boolean(result.partial),
-        reasons: [...result.reasons],
+        partial,
+        reasons,
         renderedText: typeof result.renderedText === 'string' ? result.renderedText : '',
       };
     } catch {
@@ -350,7 +371,15 @@ export async function registerRecallTools(
   const desiredEnabled = Boolean(settings.enabled && settings.pull.enabled);
 
   if (bridge.registeredToolsApis.has(toolsApi)) {
-    await syncRecallToolEnabled(toolsApi, desiredEnabled);
+    const synced = await syncRecallToolEnabled(toolsApi, desiredEnabled);
+    if (desiredEnabled && !synced) {
+      bridge.toolRegisteredState.set(toolsApi, false);
+      return { registered: false };
+    }
+    if (synced) {
+      bridge.toolRegisteredState.set(toolsApi, true);
+      return { registered: true };
+    }
     return { registered: bridge.toolRegisteredState.get(toolsApi) ?? true };
   }
 
@@ -374,9 +403,10 @@ export async function registerRecallTools(
   } catch (err) {
     if (await isToolListed(toolsApi)) {
       bridge.registeredToolsApis.add(toolsApi);
-      bridge.toolRegisteredState.set(toolsApi, true);
-      await syncRecallToolEnabled(toolsApi, desiredEnabled);
-      return { registered: true };
+      const synced = await syncRecallToolEnabled(toolsApi, desiredEnabled);
+      const healthy = !desiredEnabled || synced;
+      bridge.toolRegisteredState.set(toolsApi, healthy);
+      return { registered: healthy };
     }
     console.warn('[Persist Reader] Failed to register search_summaries tool:', err);
     return { registered: false };

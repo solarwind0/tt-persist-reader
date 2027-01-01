@@ -1,14 +1,17 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, inject, onUnmounted, reactive, ref, watch } from 'vue';
 import { useI18n } from '../../i18n';
 import type { MessageKey } from '../../i18n/types';
-import type {
-  CredentialStorageMode,
-  PushQueryMode,
-  RecallPathMode,
-  RecallUiPort,
+import {
+  RECALL_LIMITS,
+  type CredentialStorageMode,
+  type PushQueryMode,
+  type RecallPathMode,
+  type RecallSettings,
+  type RecallUiPort,
 } from '../../recall/contracts';
 import Icon from '../Icon.vue';
+import { RECALL_DRAFT_REGISTRY_KEY } from './draft-flush';
 import ModelConnectionForm from './ModelConnectionForm.vue';
 import RecallIndexPanel from './RecallIndexPanel.vue';
 
@@ -17,6 +20,10 @@ const props = defineProps<{
 }>();
 
 const { t } = useI18n();
+const draftRegistry = inject(RECALL_DRAFT_REGISTRY_KEY, null);
+
+const settingsRootRef = ref<HTMLElement | null>(null);
+const manualPathInputRef = ref<HTMLInputElement | null>(null);
 
 const manualPathDraft = ref(props.recallUi.settings.manualPath);
 watch(
@@ -25,6 +32,29 @@ watch(
     manualPathDraft.value = val;
   },
 );
+
+// Per-field edit versioning + active draft tracking so stale async saves never clobber newer edits (N05)
+const numericEditVersions = new Map<string, number>();
+const numericDrafts = reactive<Record<string, string>>({});
+
+function bumpFieldVersion(fieldKey: string): number {
+  const next = (numericEditVersions.get(fieldKey) ?? 0) + 1;
+  numericEditVersions.set(fieldKey, next);
+  return next;
+}
+
+function getFieldVersion(fieldKey: string): number {
+  return numericEditVersions.get(fieldKey) ?? 0;
+}
+
+function numericDisplayValue(fieldKey: string, savedValue: number): string | number {
+  return fieldKey in numericDrafts ? numericDrafts[fieldKey] : savedValue;
+}
+
+function onNumericInput(e: Event, fieldKey: string) {
+  bumpFieldVersion(fieldKey);
+  numericDrafts[fieldKey] = (e.target as HTMLInputElement).value;
+}
 
 const macroEngineLabel = computed(() => {
   const mode = props.recallUi.macroEngineMode.value;
@@ -45,10 +75,49 @@ const detectedPathSummary = computed(() => {
   });
 });
 
-function readInt(e: Event, min: number, max?: number): number | null {
-  const rawStr = (e.target as HTMLInputElement).value.trim();
-  if (!rawStr) return null;
-  const raw = Number(rawStr);
+type WindowField = 'from' | 'to';
+type PushField =
+  | 'tailLines'
+  | 'userMaxChars'
+  | 'excludeRecentLines'
+  | 'timeoutMs'
+  | 'topK'
+  | 'contextLines'
+  | 'maxChars';
+type PullField =
+  | 'topK'
+  | 'excludeRecentLines'
+  | 'contextLines'
+  | 'maxTotalHits'
+  | 'maxTotalChars';
+
+const WINDOW_FIELD_BOUNDS: readonly [WindowField, { readonly min: number; readonly max: number }][] = [
+  ['from', RECALL_LIMITS.windowFrom],
+  ['to', RECALL_LIMITS.windowTo],
+];
+
+const PUSH_FIELD_BOUNDS: readonly [PushField, { readonly min: number; readonly max: number }][] = [
+  ['tailLines', RECALL_LIMITS.pushTailLines],
+  ['userMaxChars', RECALL_LIMITS.pushUserMaxChars],
+  ['excludeRecentLines', RECALL_LIMITS.excludeRecentLines],
+  ['timeoutMs', RECALL_LIMITS.pushTimeoutMs],
+  ['topK', RECALL_LIMITS.pushTopK],
+  ['contextLines', RECALL_LIMITS.contextLines],
+  ['maxChars', RECALL_LIMITS.pushMaxChars],
+];
+
+const PULL_FIELD_BOUNDS: readonly [PullField, { readonly min: number; readonly max: number }][] = [
+  ['topK', RECALL_LIMITS.pullTopK],
+  ['excludeRecentLines', RECALL_LIMITS.excludeRecentLines],
+  ['contextLines', RECALL_LIMITS.contextLines],
+  ['maxTotalHits', RECALL_LIMITS.maxTotalHits],
+  ['maxTotalChars', RECALL_LIMITS.pullMaxTotalChars],
+];
+
+function parseClampedInt(rawStr: string, min: number, max?: number): number | null {
+  const trimmed = rawStr.trim();
+  if (!trimmed) return null;
+  const raw = Number(trimmed);
   if (!Number.isFinite(raw)) return null;
   let val = Math.floor(raw);
   if (val < min) val = min;
@@ -56,26 +125,170 @@ function readInt(e: Event, min: number, max?: number): number | null {
   return val;
 }
 
+function readInt(e: Event, min: number, max?: number): number | null {
+  return parseClampedInt((e.target as HTMLInputElement).value, min, max);
+}
+
 async function commitIntInput(
   e: Event,
+  fieldKey: string,
   min: number,
   max: number,
   readCurrent: () => number,
   save: (val: number) => Promise<void>,
 ) {
   const input = e.target as HTMLInputElement;
+  const commitVersion = bumpFieldVersion(fieldKey);
   const val = readInt(e, min, max);
   if (val === null) {
+    delete numericDrafts[fieldKey];
     input.value = String(readCurrent());
     return;
   }
+  numericDrafts[fieldKey] = String(val);
   input.value = String(val);
   try {
     await save(val);
   } finally {
-    input.value = String(readCurrent());
+    if (getFieldVersion(fieldKey) === commitVersion) {
+      delete numericDrafts[fieldKey];
+      input.value = String(readCurrent());
+    }
   }
 }
+
+function flushOwnDrafts(): Promise<void> | void {
+  const patch: Partial<RecallSettings> = {};
+  const flushedFields: Array<{
+    key: string;
+    version: number;
+    input: HTMLInputElement;
+    readCurrent: () => number;
+  }> = [];
+
+  const rawManualPath = manualPathInputRef.value
+    ? manualPathInputRef.value.value
+    : manualPathDraft.value;
+  const trimmedManualPath = rawManualPath.trim();
+  if (trimmedManualPath !== props.recallUi.settings.manualPath) {
+    manualPathDraft.value = trimmedManualPath;
+    if (manualPathInputRef.value) {
+      manualPathInputRef.value.value = trimmedManualPath;
+    }
+    patch.manualPath = trimmedManualPath;
+  }
+
+  const root = settingsRootRef.value;
+  if (root) {
+    const nextWindow = { ...props.recallUi.settings.window };
+    let windowDirty = false;
+    for (const [field, bounds] of WINDOW_FIELD_BOUNDS) {
+      const input = root.querySelector<HTMLInputElement>(`input[data-window-field="${field}"]`);
+      if (!input) continue;
+      const fieldKey = `window.${field}`;
+      const parsed = parseClampedInt(input.value, bounds.min, bounds.max);
+      if (parsed === null) {
+        delete numericDrafts[fieldKey];
+        input.value = String(nextWindow[field]);
+      } else {
+        input.value = String(parsed);
+        if (parsed !== nextWindow[field]) {
+          nextWindow[field] = parsed;
+          windowDirty = true;
+          const version = bumpFieldVersion(fieldKey);
+          numericDrafts[fieldKey] = String(parsed);
+          flushedFields.push({
+            key: fieldKey,
+            version,
+            input,
+            readCurrent: () => props.recallUi.settings.window[field],
+          });
+        } else {
+          delete numericDrafts[fieldKey];
+        }
+      }
+    }
+    if (windowDirty) patch.window = nextWindow;
+
+    const nextPush = { ...props.recallUi.settings.push };
+    let pushDirty = false;
+    for (const [field, bounds] of PUSH_FIELD_BOUNDS) {
+      const input = root.querySelector<HTMLInputElement>(`input[data-push-field="${field}"]`);
+      if (!input) continue;
+      const fieldKey = `push.${field}`;
+      const parsed = parseClampedInt(input.value, bounds.min, bounds.max);
+      if (parsed === null) {
+        delete numericDrafts[fieldKey];
+        input.value = String(nextPush[field]);
+      } else {
+        input.value = String(parsed);
+        if (parsed !== nextPush[field]) {
+          nextPush[field] = parsed;
+          pushDirty = true;
+          const version = bumpFieldVersion(fieldKey);
+          numericDrafts[fieldKey] = String(parsed);
+          flushedFields.push({
+            key: fieldKey,
+            version,
+            input,
+            readCurrent: () => props.recallUi.settings.push[field],
+          });
+        } else {
+          delete numericDrafts[fieldKey];
+        }
+      }
+    }
+    if (pushDirty) patch.push = nextPush;
+
+    const nextPull = { ...props.recallUi.settings.pull };
+    let pullDirty = false;
+    for (const [field, bounds] of PULL_FIELD_BOUNDS) {
+      const input = root.querySelector<HTMLInputElement>(`input[data-pull-field="${field}"]`);
+      if (!input) continue;
+      const fieldKey = `pull.${field}`;
+      const parsed = parseClampedInt(input.value, bounds.min, bounds.max);
+      if (parsed === null) {
+        delete numericDrafts[fieldKey];
+        input.value = String(nextPull[field]);
+      } else {
+        input.value = String(parsed);
+        if (parsed !== nextPull[field]) {
+          nextPull[field] = parsed;
+          pullDirty = true;
+          const version = bumpFieldVersion(fieldKey);
+          numericDrafts[fieldKey] = String(parsed);
+          flushedFields.push({
+            key: fieldKey,
+            version,
+            input,
+            readCurrent: () => props.recallUi.settings.pull[field],
+          });
+        } else {
+          delete numericDrafts[fieldKey];
+        }
+      }
+    }
+    if (pullDirty) patch.pull = nextPull;
+  }
+
+  if (Object.keys(patch).length > 0) {
+    return props.recallUi.updateSettings(patch).finally(() => {
+      for (const item of flushedFields) {
+        if (getFieldVersion(item.key) === item.version) {
+          delete numericDrafts[item.key];
+          item.input.value = String(item.readCurrent());
+        }
+      }
+    });
+  }
+}
+
+const unregisterDraftFlusher = draftRegistry?.register(flushOwnDrafts);
+onUnmounted(() => {
+  unregisterDraftFlusher?.();
+});
+
+defineExpose({ flushDrafts: flushOwnDrafts });
 
 function onToggleMaster(e: Event) {
   const enabled = (e.target as HTMLInputElement).checked;
@@ -87,10 +300,13 @@ function setPathMode(mode: RecallPathMode) {
 }
 
 function commitManualPath() {
-  void props.recallUi.updateSettings({ manualPath: manualPathDraft.value.trim() });
+  const trimmed = manualPathDraft.value.trim();
+  manualPathDraft.value = trimmed;
+  void props.recallUi.updateSettings({ manualPath: trimmed });
 }
 
 function setCredentialStorage(mode: CredentialStorageMode) {
+  if (props.recallUi.credentialBusy.value) return;
   void props.recallUi.updateSettings({ credentialStorage: mode });
 }
 
@@ -104,8 +320,9 @@ function onToggleWindow(e: Event) {
 function onWindowFrom(e: Event) {
   void commitIntInput(
     e,
-    1,
-    500,
+    'window.from',
+    RECALL_LIMITS.windowFrom.min,
+    RECALL_LIMITS.windowFrom.max,
     () => props.recallUi.settings.window.from,
     (val) =>
       props.recallUi.updateSettings({
@@ -117,8 +334,9 @@ function onWindowFrom(e: Event) {
 function onWindowTo(e: Event) {
   void commitIntInput(
     e,
-    1,
-    500,
+    'window.to',
+    RECALL_LIMITS.windowTo.min,
+    RECALL_LIMITS.windowTo.max,
     () => props.recallUi.settings.window.to,
     (val) =>
       props.recallUi.updateSettings({
@@ -143,12 +361,13 @@ function onPushQueryMode(e: Event) {
 
 function onPushNumber(
   e: Event,
-  field: 'tailLines' | 'userMaxChars' | 'excludeRecentLines' | 'timeoutMs' | 'topK' | 'contextLines' | 'maxChars',
+  field: PushField,
   min: number,
   max: number,
 ) {
   void commitIntInput(
     e,
+    `push.${field}`,
     min,
     max,
     () => props.recallUi.settings.push[field],
@@ -175,12 +394,13 @@ function onPullAllowCustomPath(e: Event) {
 
 function onPullNumber(
   e: Event,
-  field: 'topK' | 'excludeRecentLines' | 'contextLines' | 'maxTotalHits' | 'maxTotalChars',
+  field: PullField,
   min: number,
   max: number,
 ) {
   void commitIntInput(
     e,
+    `pull.${field}`,
     min,
     max,
     () => props.recallUi.settings.pull[field],
@@ -193,7 +413,7 @@ function onPullNumber(
 </script>
 
 <template>
-  <div class="ttpr-recall-settings-scroll">
+  <div ref="settingsRootRef" class="ttpr-recall-settings-scroll">
     <div class="ttpr-recall-settings-inner">
       <!-- Master Switch & Engine Status -->
       <section class="ttpr-recall-card ttpr-recall-master-card">
@@ -299,8 +519,10 @@ function onPullNumber(
             <label v-else class="ttpr-recall-field">
               <span class="ttpr-recall-field-label">{{ t('recall.manualPathLabel') }}</span>
               <input
+                ref="manualPathInputRef"
                 v-model="manualPathDraft"
                 type="text"
+                data-recall-field="manualPath"
                 class="ttpr-input ttpr-mono"
                 :placeholder="t('recall.manualPathPlaceholder')"
                 autocomplete="off"
@@ -316,20 +538,41 @@ function onPullNumber(
             <div class="ttpr-pill-group">
               <button
                 type="button"
-                class="ttpr-pill-opt"
+                class="ttpr-pill-opt ttpr-recall-cred-storage-btn"
+                data-cred-storage="extension-store"
                 :class="{ 'is-active': recallUi.settings.credentialStorage === 'extension-store' }"
+                :disabled="recallUi.credentialBusy.value"
                 @click="setCredentialStorage('extension-store')"
               >
                 {{ t('recall.credStorageStore') }}
               </button>
               <button
                 type="button"
-                class="ttpr-pill-opt"
+                class="ttpr-pill-opt ttpr-recall-cred-storage-btn"
+                data-cred-storage="session"
                 :class="{ 'is-active': recallUi.settings.credentialStorage === 'session' }"
+                :disabled="recallUi.credentialBusy.value"
                 @click="setCredentialStorage('session')"
               >
                 {{ t('recall.credStorageSession') }}
               </button>
+            </div>
+            <div
+              v-if="recallUi.credentialBusy.value"
+              class="ttpr-recall-field-hint ttpr-recall-cred-busy-hint"
+              role="status"
+            >
+              {{ t('recall.credBusyHint') }}
+            </div>
+            <div
+              v-if="recallUi.credentialError.value"
+              class="ttpr-recall-cred-error ttpr-recall-storage-cred-error"
+              role="alert"
+            >
+              <Icon name="alert" :size="13" />
+              <span>
+                {{ t('recall.credErrorBanner', { message: recallUi.credentialError.value }) }}
+              </span>
             </div>
             <div class="ttpr-recall-field-hint">{{ t('recall.credStorageHint') }}</div>
           </div>
@@ -360,11 +603,12 @@ function onPullNumber(
             <span class="ttpr-recall-field-label">{{ t('recall.windowFrom') }}</span>
             <input
               type="number"
-              min="1"
-              max="500"
+              :min="RECALL_LIMITS.windowFrom.min"
+              :max="RECALL_LIMITS.windowFrom.max"
               data-window-field="from"
               class="ttpr-input ttpr-mono"
-              :value="recallUi.settings.window.from"
+              :value="numericDisplayValue('window.from', recallUi.settings.window.from)"
+              @input="onNumericInput($event, 'window.from')"
               @change="onWindowFrom"
             />
           </label>
@@ -373,11 +617,12 @@ function onPullNumber(
             <span class="ttpr-recall-field-label">{{ t('recall.windowTo') }}</span>
             <input
               type="number"
-              min="1"
-              max="500"
+              :min="RECALL_LIMITS.windowTo.min"
+              :max="RECALL_LIMITS.windowTo.max"
               data-window-field="to"
               class="ttpr-input ttpr-mono"
-              :value="recallUi.settings.window.to"
+              :value="numericDisplayValue('window.to', recallUi.settings.window.to)"
+              @input="onNumericInput($event, 'window.to')"
               @change="onWindowTo"
             />
           </label>
@@ -421,12 +666,20 @@ function onPullNumber(
             <span class="ttpr-recall-field-label">{{ t('recall.pushTailLines') }}</span>
             <input
               type="number"
-              min="1"
-              max="50"
+              :min="RECALL_LIMITS.pushTailLines.min"
+              :max="RECALL_LIMITS.pushTailLines.max"
               data-push-field="tailLines"
               class="ttpr-input ttpr-mono"
-              :value="recallUi.settings.push.tailLines"
-              @change="onPushNumber($event, 'tailLines', 1, 50)"
+              :value="numericDisplayValue('push.tailLines', recallUi.settings.push.tailLines)"
+              @input="onNumericInput($event, 'push.tailLines')"
+              @change="
+                onPushNumber(
+                  $event,
+                  'tailLines',
+                  RECALL_LIMITS.pushTailLines.min,
+                  RECALL_LIMITS.pushTailLines.max,
+                )
+              "
             />
           </label>
 
@@ -434,12 +687,20 @@ function onPullNumber(
             <span class="ttpr-recall-field-label">{{ t('recall.pushUserMaxChars') }}</span>
             <input
               type="number"
-              min="50"
-              max="4000"
+              :min="RECALL_LIMITS.pushUserMaxChars.min"
+              :max="RECALL_LIMITS.pushUserMaxChars.max"
               data-push-field="userMaxChars"
               class="ttpr-input ttpr-mono"
-              :value="recallUi.settings.push.userMaxChars"
-              @change="onPushNumber($event, 'userMaxChars', 50, 4000)"
+              :value="numericDisplayValue('push.userMaxChars', recallUi.settings.push.userMaxChars)"
+              @input="onNumericInput($event, 'push.userMaxChars')"
+              @change="
+                onPushNumber(
+                  $event,
+                  'userMaxChars',
+                  RECALL_LIMITS.pushUserMaxChars.min,
+                  RECALL_LIMITS.pushUserMaxChars.max,
+                )
+              "
             />
           </label>
 
@@ -447,12 +708,25 @@ function onPullNumber(
             <span class="ttpr-recall-field-label">{{ t('recall.pushExcludeRecent') }}</span>
             <input
               type="number"
-              min="0"
-              max="500"
+              :min="RECALL_LIMITS.excludeRecentLines.min"
+              :max="RECALL_LIMITS.excludeRecentLines.max"
               data-push-field="excludeRecentLines"
               class="ttpr-input ttpr-mono"
-              :value="recallUi.settings.push.excludeRecentLines"
-              @change="onPushNumber($event, 'excludeRecentLines', 0, 500)"
+              :value="
+                numericDisplayValue(
+                  'push.excludeRecentLines',
+                  recallUi.settings.push.excludeRecentLines,
+                )
+              "
+              @input="onNumericInput($event, 'push.excludeRecentLines')"
+              @change="
+                onPushNumber(
+                  $event,
+                  'excludeRecentLines',
+                  RECALL_LIMITS.excludeRecentLines.min,
+                  RECALL_LIMITS.excludeRecentLines.max,
+                )
+              "
             />
           </label>
 
@@ -460,13 +734,21 @@ function onPullNumber(
             <span class="ttpr-recall-field-label">{{ t('recall.pushTimeoutMs') }}</span>
             <input
               type="number"
-              min="500"
-              max="60000"
+              :min="RECALL_LIMITS.pushTimeoutMs.min"
+              :max="RECALL_LIMITS.pushTimeoutMs.max"
               step="100"
               data-push-field="timeoutMs"
               class="ttpr-input ttpr-mono"
-              :value="recallUi.settings.push.timeoutMs"
-              @change="onPushNumber($event, 'timeoutMs', 500, 60000)"
+              :value="numericDisplayValue('push.timeoutMs', recallUi.settings.push.timeoutMs)"
+              @input="onNumericInput($event, 'push.timeoutMs')"
+              @change="
+                onPushNumber(
+                  $event,
+                  'timeoutMs',
+                  RECALL_LIMITS.pushTimeoutMs.min,
+                  RECALL_LIMITS.pushTimeoutMs.max,
+                )
+              "
             />
           </label>
 
@@ -474,12 +756,20 @@ function onPullNumber(
             <span class="ttpr-recall-field-label">{{ t('recall.pushTopK') }}</span>
             <input
               type="number"
-              min="1"
-              max="20"
+              :min="RECALL_LIMITS.pushTopK.min"
+              :max="RECALL_LIMITS.pushTopK.max"
               data-push-field="topK"
               class="ttpr-input ttpr-mono"
-              :value="recallUi.settings.push.topK"
-              @change="onPushNumber($event, 'topK', 1, 20)"
+              :value="numericDisplayValue('push.topK', recallUi.settings.push.topK)"
+              @input="onNumericInput($event, 'push.topK')"
+              @change="
+                onPushNumber(
+                  $event,
+                  'topK',
+                  RECALL_LIMITS.pushTopK.min,
+                  RECALL_LIMITS.pushTopK.max,
+                )
+              "
             />
           </label>
 
@@ -487,12 +777,20 @@ function onPullNumber(
             <span class="ttpr-recall-field-label">{{ t('recall.pushContextLines') }}</span>
             <input
               type="number"
-              min="0"
-              max="3"
+              :min="RECALL_LIMITS.contextLines.min"
+              :max="RECALL_LIMITS.contextLines.max"
               data-push-field="contextLines"
               class="ttpr-input ttpr-mono"
-              :value="recallUi.settings.push.contextLines"
-              @change="onPushNumber($event, 'contextLines', 0, 3)"
+              :value="numericDisplayValue('push.contextLines', recallUi.settings.push.contextLines)"
+              @input="onNumericInput($event, 'push.contextLines')"
+              @change="
+                onPushNumber(
+                  $event,
+                  'contextLines',
+                  RECALL_LIMITS.contextLines.min,
+                  RECALL_LIMITS.contextLines.max,
+                )
+              "
             />
           </label>
 
@@ -500,13 +798,21 @@ function onPullNumber(
             <span class="ttpr-recall-field-label">{{ t('recall.pushMaxChars') }}</span>
             <input
               type="number"
-              min="100"
-              max="20000"
+              :min="RECALL_LIMITS.pushMaxChars.min"
+              :max="RECALL_LIMITS.pushMaxChars.max"
               step="100"
               data-push-field="maxChars"
               class="ttpr-input ttpr-mono"
-              :value="recallUi.settings.push.maxChars"
-              @change="onPushNumber($event, 'maxChars', 100, 20000)"
+              :value="numericDisplayValue('push.maxChars', recallUi.settings.push.maxChars)"
+              @input="onNumericInput($event, 'push.maxChars')"
+              @change="
+                onPushNumber(
+                  $event,
+                  'maxChars',
+                  RECALL_LIMITS.pushMaxChars.min,
+                  RECALL_LIMITS.pushMaxChars.max,
+                )
+              "
             />
           </label>
         </div>
@@ -541,12 +847,20 @@ function onPullNumber(
             <span class="ttpr-recall-field-label">{{ t('recall.pullTopK') }}</span>
             <input
               type="number"
-              min="1"
-              max="10"
+              :min="RECALL_LIMITS.pullTopK.min"
+              :max="RECALL_LIMITS.pullTopK.max"
               data-pull-field="topK"
               class="ttpr-input ttpr-mono"
-              :value="recallUi.settings.pull.topK"
-              @change="onPullNumber($event, 'topK', 1, 10)"
+              :value="numericDisplayValue('pull.topK', recallUi.settings.pull.topK)"
+              @input="onNumericInput($event, 'pull.topK')"
+              @change="
+                onPullNumber(
+                  $event,
+                  'topK',
+                  RECALL_LIMITS.pullTopK.min,
+                  RECALL_LIMITS.pullTopK.max,
+                )
+              "
             />
           </label>
 
@@ -554,12 +868,25 @@ function onPullNumber(
             <span class="ttpr-recall-field-label">{{ t('recall.pullExcludeRecent') }}</span>
             <input
               type="number"
-              min="0"
-              max="500"
+              :min="RECALL_LIMITS.excludeRecentLines.min"
+              :max="RECALL_LIMITS.excludeRecentLines.max"
               data-pull-field="excludeRecentLines"
               class="ttpr-input ttpr-mono"
-              :value="recallUi.settings.pull.excludeRecentLines"
-              @change="onPullNumber($event, 'excludeRecentLines', 0, 500)"
+              :value="
+                numericDisplayValue(
+                  'pull.excludeRecentLines',
+                  recallUi.settings.pull.excludeRecentLines,
+                )
+              "
+              @input="onNumericInput($event, 'pull.excludeRecentLines')"
+              @change="
+                onPullNumber(
+                  $event,
+                  'excludeRecentLines',
+                  RECALL_LIMITS.excludeRecentLines.min,
+                  RECALL_LIMITS.excludeRecentLines.max,
+                )
+              "
             />
           </label>
 
@@ -567,12 +894,20 @@ function onPullNumber(
             <span class="ttpr-recall-field-label">{{ t('recall.pullContextLines') }}</span>
             <input
               type="number"
-              min="0"
-              max="3"
+              :min="RECALL_LIMITS.contextLines.min"
+              :max="RECALL_LIMITS.contextLines.max"
               data-pull-field="contextLines"
               class="ttpr-input ttpr-mono"
-              :value="recallUi.settings.pull.contextLines"
-              @change="onPullNumber($event, 'contextLines', 0, 3)"
+              :value="numericDisplayValue('pull.contextLines', recallUi.settings.pull.contextLines)"
+              @input="onNumericInput($event, 'pull.contextLines')"
+              @change="
+                onPullNumber(
+                  $event,
+                  'contextLines',
+                  RECALL_LIMITS.contextLines.min,
+                  RECALL_LIMITS.contextLines.max,
+                )
+              "
             />
           </label>
 
@@ -580,12 +915,20 @@ function onPullNumber(
             <span class="ttpr-recall-field-label">{{ t('recall.pullMaxTotalHits') }}</span>
             <input
               type="number"
-              min="1"
-              max="50"
+              :min="RECALL_LIMITS.maxTotalHits.min"
+              :max="RECALL_LIMITS.maxTotalHits.max"
               data-pull-field="maxTotalHits"
               class="ttpr-input ttpr-mono"
-              :value="recallUi.settings.pull.maxTotalHits"
-              @change="onPullNumber($event, 'maxTotalHits', 1, 50)"
+              :value="numericDisplayValue('pull.maxTotalHits', recallUi.settings.pull.maxTotalHits)"
+              @input="onNumericInput($event, 'pull.maxTotalHits')"
+              @change="
+                onPullNumber(
+                  $event,
+                  'maxTotalHits',
+                  RECALL_LIMITS.maxTotalHits.min,
+                  RECALL_LIMITS.maxTotalHits.max,
+                )
+              "
             />
           </label>
 
@@ -593,13 +936,23 @@ function onPullNumber(
             <span class="ttpr-recall-field-label">{{ t('recall.pullMaxTotalChars') }}</span>
             <input
               type="number"
-              min="200"
-              max="40000"
+              :min="RECALL_LIMITS.pullMaxTotalChars.min"
+              :max="RECALL_LIMITS.pullMaxTotalChars.max"
               step="200"
               data-pull-field="maxTotalChars"
               class="ttpr-input ttpr-mono"
-              :value="recallUi.settings.pull.maxTotalChars"
-              @change="onPullNumber($event, 'maxTotalChars', 200, 40000)"
+              :value="
+                numericDisplayValue('pull.maxTotalChars', recallUi.settings.pull.maxTotalChars)
+              "
+              @input="onNumericInput($event, 'pull.maxTotalChars')"
+              @change="
+                onPullNumber(
+                  $event,
+                  'maxTotalChars',
+                  RECALL_LIMITS.pullMaxTotalChars.min,
+                  RECALL_LIMITS.pullMaxTotalChars.max,
+                )
+              "
             />
           </label>
         </div>

@@ -205,6 +205,9 @@ export interface Messages {
   'recall.macroEngineBadge': string;
   'recall.toolStatusBadge': string;
   'recall.legacyMacroNotice': string;
+  'recall.settingsSaveError': string;
+  'recall.settingsRetrySave': string;
+  'recall.settingsRetryingSave': string;
 
   'recall.sourceSection': string;
   'recall.pathMode': string;
@@ -223,6 +226,8 @@ export interface Messages {
   'recall.credStorageStore': string;
   'recall.credStorageSession': string;
   'recall.credStorageHint': string;
+  'recall.credBusyHint': string;
+  'recall.credErrorBanner': string;
 
   'recall.windowSection': string;
   'recall.windowEnable': string;
@@ -266,11 +271,15 @@ export interface Messages {
   'recall.dimensionsLabel': string;
   'recall.dimensionsPlaceholder': string;
   'recall.dimensionsHint': string;
+  'recall.dimensionsGuardrailWarn': string;
   'recall.queryInstructionLabel': string;
   'recall.queryInstructionPresetBtn': string;
   'recall.queryInstructionPlaceholder': string;
   'recall.queryInstructionHint': string;
+  'recall.queryInstructionCount': string;
+  'recall.queryInstructionOverLimit': string;
   'recall.batchSizeLabel': string;
+  'recall.batchSizeGuardrailWarn': string;
   'recall.thresholdLabel': string;
   'recall.thresholdPlaceholder': string;
   'recall.concurrencyLabel': string;
@@ -279,6 +288,7 @@ export interface Messages {
   'recall.apiKeyConfigured': string;
   'recall.apiKeyConfiguredNoPreview': string;
   'recall.apiKeyUnconfigured': string;
+  'recall.apiKeyStatusError': string;
   'recall.apiKeyPlaceholder': string;
   'recall.apiKeySave': string;
   'recall.apiKeySaving': string;
@@ -292,6 +302,8 @@ export interface Messages {
   'recall.testDimensions': string;
   'recall.testScores': string;
   'recall.testResolvedUrl': string;
+  'recall.testWithInstruction': string;
+  'recall.testErrorCode': string;
 
   'recall.indexTitle': string;
   'recall.indexRefresh': string;
@@ -310,6 +322,8 @@ export interface Messages {
   'recall.indexOldModelDetail': string;
   'recall.indexSize': string;
   'recall.indexRebuild': string;
+  'recall.indexForceRebuild': string;
+  'recall.indexForceRebuildHint': string;
   'recall.indexCancel': string;
   'recall.indexClearOld': string;
   'recall.indexClearChat': string;
@@ -328,6 +342,10 @@ export interface Messages {
 
   'recall.tracesTitle': string;
   'recall.tracesClear': string;
+  'recall.tracesClearCurrentChat': string;
+  'recall.tracesClearAll': string;
+  'recall.traceScopeCurrentChat': string;
+  'recall.traceScopeAllChats': string;
   'recall.tracesEmpty': string;
   'recall.tracesSelectHint': string;
   'recall.filterAll': string;
@@ -343,6 +361,7 @@ export interface Messages {
   'recall.status.skipped': string;
   'recall.status.error': string;
   'recall.traceHitsCount': string;
+  'recall.traceWindowLinesCount': string;
   'recall.traceMeta': string;
   'recall.traceGenType': string;
   'recall.traceFloor': string;
@@ -363,6 +382,17 @@ export interface Messages {
   'recall.traceCacheStats': string;
   'recall.traceQueries': string;
   'recall.traceReasons': string;
+  'recall.reason.http-401': string;
+  'recall.reason.http-404': string;
+  'recall.reason.http-429': string;
+  'recall.reason.network-error': string;
+  'recall.reason.index-incomplete': string;
+  'recall.reason.events-truncated': string;
+  'recall.reason.late-prewarm': string;
+  'recall.reason.dimension-mismatch-rebuild': string;
+  'recall.reason.no-document': string;
+  'recall.reason.timeout': string;
+  'recall.reason.cancelled': string;
   'recall.traceHits': string;
   'recall.tracePreview': string;
   'recall.tracePreviewExpand': string;
@@ -380,6 +410,7 @@ export interface Messages {
   'recall.sandboxQueriesLabel': string;
   'recall.sandboxQueriesPlaceholder': string;
   'recall.sandboxQueryCount': string;
+  'recall.sandboxQueryLimitWarn': string;
   'recall.sandboxTopK': string;
   'recall.sandboxExcludeRecent': string;
   'recall.sandboxContextLines': string;
@@ -387,12 +418,23 @@ export interface Messages {
   'recall.sandboxFilePathPlaceholder': string;
   'recall.sandboxRerankToggle': string;
   'recall.sandboxRerankThreshold': string;
+  'recall.sandboxMaxTotalHitsHint': string;
+  'recall.sandboxAppliedTitle': string;
+  'recall.sandboxAppliedTopK': string;
+  'recall.sandboxAppliedExclude': string;
+  'recall.sandboxAppliedContext': string;
+  'recall.sandboxAppliedMaxHits': string;
+  'recall.sandboxAppliedRerankOn': string;
+  'recall.sandboxAppliedRerankOnThreshold': string;
+  'recall.sandboxAppliedRerankOff': string;
+  'recall.sandboxAppliedFilePath': string;
   'recall.sandboxRun': string;
   'recall.sandboxRunning': string;
   'recall.sandboxCancel': string;
   'recall.sandboxEmptyQuery': string;
   'recall.sandboxNoHits': string;
   'recall.sandboxRenderedTitle': string;
+  'recall.sandboxRenderedHint': string;
   'recall.sandboxCopyOutput': string;
 }
 

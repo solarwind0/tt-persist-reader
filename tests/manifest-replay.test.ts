@@ -383,4 +383,126 @@ describe('hybrid manifest discovery and chain replay', () => {
     expect(buildFileTree(result.files)).toMatchObject([{ path: 'persist/a', kind: 'file' }]);
     expect(readWorkspaceFile).not.toHaveBeenCalled();
   });
+
+  it('aborts early on pre-aborted or mid-chain AbortSignal without reading remaining ancestors (P1-10)', async () => {
+    const v1 = makeVersion(0, 'run_a1', 'sa1', null);
+    const v2 = makeVersion(1, 'run_a2', 'sa2', 'sa1');
+    const v3 = makeVersion(2, 'run_a3', 'sa3', 'sa2');
+    const floors = wrapFloors([v1, v2, v3]);
+
+    // Pre-aborted signal -> zero calls
+    const preAc = new AbortController();
+    preAc.abort();
+    const getRunEventsPre = vi.fn(async () => [commit(v3, [added])]);
+    await expect(
+      discoverPersistManifest(
+        v3,
+        floors,
+        { getRunEvents: getRunEventsPre, readWorkspaceFile: async () => null },
+        [],
+        preAc.signal,
+      ),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(getRunEventsPre).not.toHaveBeenCalled();
+
+    // Mid-chain abort after v3 -> v2 and v1 must never be read
+    const midAc = new AbortController();
+    const visitedRuns: string[] = [];
+    const getRunEventsMid = vi.fn(async (runId: string) => {
+      visitedRuns.push(runId);
+      if (runId === 'run_a3') {
+        midAc.abort();
+        return [commit(v3, [changed])];
+      }
+      return [commit(runId === 'run_a2' ? v2 : v1, [added])];
+    });
+    await expect(
+      discoverPersistManifest(
+        v3,
+        floors,
+        { getRunEvents: getRunEventsMid, readWorkspaceFile: async () => null },
+        [],
+        midAc.signal,
+      ),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(visitedRuns).toEqual(['run_a3']);
+  });
+
+  it('recovers via baseStateId-verified input snapshot when ancestor replay fails due to missing_events, history_truncated, or invalid_commit (N15)', async () => {
+    const ancestor = makeVersion(0, 'anc', 's0', null);
+    const target = makeVersion(1, 'cur', 's1', 's0');
+    const floors = wrapFloors([ancestor, target]);
+    const fileB = { kind: 'added', path: 'persist/b.md', sha256: 'sha-b', bytes: 8 };
+    const snapshotText = JSON.stringify({
+      baseStateId: 's0',
+      files: [added, fileB],
+      directories: [],
+    });
+
+    // Case 1: Ancestor event read throws (missing_events)
+    const readSnap1 = vi.fn(async (_run: string, path: string): Promise<ReadWorkspaceFileResult> => ({
+      path,
+      text: snapshotText,
+      chars: snapshotText.length,
+      words: 1,
+      sha256: 'snap-sha',
+    }));
+    const resErr = await discoverPersistManifest(target, floors, {
+      readWorkspaceFile: readSnap1,
+      getRunEvents: async (runId) => {
+        if (runId === 'anc') throw new Error('IPC error');
+        return [commit(target, [changed])];
+      },
+    });
+    expect(resErr.source).toBe('snapshot');
+    expect(resErr.mayBeIncomplete).toBe(false);
+    expect(resErr.byPath.get('persist/b.md')?.sha256).toBe('sha-b');
+    expect(resErr.byPath.get('persist/a')?.sha256).toBe('after');
+    expect(readSnap1).toHaveBeenCalledWith('cur', 'input/persist_snapshot.json');
+
+    // Case 2: Ancestor events truncated past 4 pages (history_truncated)
+    const readSnap2 = vi.fn(async (_run: string, path: string): Promise<ReadWorkspaceFileResult> => ({
+      path,
+      text: snapshotText,
+      chars: snapshotText.length,
+      words: 1,
+      sha256: 'snap-sha',
+    }));
+    const resTrunc = await discoverPersistManifest(target, floors, {
+      readWorkspaceFile: readSnap2,
+      readRunEvents: async ({ runId, beforeSeq = Number.MAX_SAFE_INTEGER, limit = 500 }) => {
+        if (runId === 'cur') {
+          return { events: [commit(target, [changed], 10)], minSeq: 10, maxSeq: 10 };
+        }
+        const start = Math.max(1, (beforeSeq === Number.MAX_SAFE_INTEGER ? 3001 : beforeSeq) - limit);
+        const batch: AgentRunEvent[] = Array.from({ length: limit }, (_, i) => ({
+          seq: start + i,
+          type: 'log',
+        }));
+        return { events: batch, minSeq: batch[0].seq, maxSeq: batch[batch.length - 1].seq };
+      },
+    });
+    expect(resTrunc.issues).toContain('history_truncated');
+    expect(resTrunc.source).toBe('snapshot');
+    expect(resTrunc.mayBeIncomplete).toBe(false);
+    expect(resTrunc.byPath.get('persist/b.md')?.sha256).toBe('sha-b');
+
+    // Case 3: Ancestor has invalid/malformed commit (invalid_commit)
+    const readSnap3 = vi.fn(async (_run: string, path: string): Promise<ReadWorkspaceFileResult> => ({
+      path,
+      text: snapshotText,
+      chars: snapshotText.length,
+      words: 1,
+      sha256: 'snap-sha',
+    }));
+    const resInvalid = await discoverPersistManifest(target, floors, {
+      readWorkspaceFile: readSnap3,
+      getRunEvents: async (runId) =>
+        runId === 'anc' ? [commit(ancestor, [null])] : [commit(target, [changed])],
+    });
+    expect(resInvalid.issues).toContain('invalid_commit');
+    expect(resInvalid.source).toBe('snapshot');
+    expect(resInvalid.mayBeIncomplete).toBe(false);
+    expect(resInvalid.byPath.get('persist/b.md')?.sha256).toBe('sha-b');
+  });
 });

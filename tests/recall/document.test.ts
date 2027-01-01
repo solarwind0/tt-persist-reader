@@ -45,6 +45,12 @@ describe('schema normalization', () => {
 });
 
 describe('summary parser', () => {
+  it('maps trimmed repeated chunks to their own UTF-16 offsets', () => {
+    const text = '🌲'.repeat(198);
+    const doc = parseSummaryDocument(text + '    ' + text + '\nnext', meta);
+    expect(doc.entries.map(e => [e.charStart, e.charEnd])).toEqual([[0, 396], [400, 796], [0, 4]]);
+    for (const e of doc.entries) expect(e.lineText.slice(e.charStart, e.charEnd)).toBe(e.text);
+  });
   it.each(['', 'abc', '树🌲', 'b'.repeat(55), 'x'.repeat(56), '词'.repeat(1000)])('hashes UTF-8 with SHA-256 %#', text => {
     expect(computeContentHash(text)).toBe(createHash('sha256').update(text).digest('hex'));
   });
@@ -101,6 +107,12 @@ describe('manifest evidence', () => {
 });
 
 describe('frozen window and passive query', () => {
+  it('caps the assembled user and tail query including newline separators by code point', () => {
+    const push = { ...DEFAULT_RECALL_SETTINGS.push, userMaxChars: 4000 };
+    expect(buildPushQuery('🌲'.repeat(2200), ['🌳'.repeat(300)], push))
+      .toBe('🌲'.repeat(2200) + '\n' + '🌳'.repeat(199));
+    expect(buildPushQuery('x'.repeat(4000), [], push)).toHaveLength(2400);
+  });
   const tailLines = Array.from({ length: 100 }, (_, i) => String(i + 1));
   const frozen = { tailLines, windowEnabled: true, defaultFrom: 31, defaultTo: 60 };
   it('keeps chronological order and clamps both endpoints', () => {

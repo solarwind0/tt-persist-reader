@@ -234,6 +234,7 @@ export function registerRecallMacros(
   }
 
   // Always register envBuilder provider once when available so both new & legacy captureContext() freeze extra cleanly
+  let providerFailed = false;
   const registerProvider = ctx.macros?.envBuilder?.registerProvider;
   if (typeof registerProvider === 'function' && !bridge.registeredProviders.has(registerProvider)) {
     try {
@@ -247,8 +248,13 @@ export function registerRecallMacros(
       });
       bridge.registeredProviders.add(registerProvider);
     } catch (err) {
+      providerFailed = true;
       console.warn('[Persist Reader] Failed to register macro env provider:', err);
     }
+  }
+
+  if (providerFailed) {
+    return { mode, registered: false };
   }
 
   if (mode === 'new') {

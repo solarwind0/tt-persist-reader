@@ -1,7 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHostClient } from '../../src/host/client';
-import { attachRecallEvents } from '../../src/host/recall-events';
+import {
+  attachRecallEvents,
+  WINDOW_ONLY_PREWARM_BUDGET_MS,
+} from '../../src/host/recall-events';
 import {
   getRecallSingletonBridge,
   resetRecallBridgeDelegates,
@@ -82,9 +85,13 @@ describe('recall-events: dual-stage prewarm, dryRun gating, and event forwarding
 
   function setupHarness(options?: {
     agentModeEnabled?: boolean | 'throw' | 'missing';
+    agentModeDelayMs?: number;
     groupId?: string | null;
     chatKind?: 'character' | 'group';
     recallEnabled?: boolean;
+    windowEnabled?: boolean;
+    pushEnabled?: boolean;
+    pushTimeoutMs?: number;
     chat?: RawChatMessage[];
     prewarmImpl?: (frame: GenerationFrame) => Promise<FrozenRecallExtra | null>;
   }) {
@@ -135,6 +142,9 @@ describe('recall-events: dual-stage prewarm, dryRun gating, and event forwarding
       getJson: vi.fn(),
       setJson: vi.fn(),
       tryGetJson: vi.fn(async ({ namespace, key }) => {
+        if (options?.agentModeDelayMs) {
+          await new Promise((r) => setTimeout(r, options.agentModeDelayMs));
+        }
         if (namespace === 'agent-system' && key === 'settings') {
           if (options?.agentModeEnabled === 'throw') {
             throw new Error('store read error');
@@ -156,12 +166,13 @@ describe('recall-events: dual-stage prewarm, dryRun gating, and event forwarding
         ? { kind: 'group' as const, chatId: 'group-1' }
         : { kind: 'character' as const, characterId: 'char-1', fileName: 'chat-main' };
 
+    const stableIdSpy = vi.fn(async () => 'chat-main');
     const api: TauriTavernApi = {
       chat: {
         current: {
           ref: () => chatRef,
           handle: () => ({
-            stableId: async () => 'chat-main',
+            stableId: stableIdSpy,
             history: {
               tail: async () => ({ startIndex: 0, messages: chat, hasMoreBefore: false }),
               before: async () => ({ startIndex: 0, messages: [], hasMoreBefore: false }),
@@ -176,6 +187,15 @@ describe('recall-events: dual-stage prewarm, dryRun gating, and event forwarding
     const settings: RecallSettings = {
       ...DEFAULT_RECALL_SETTINGS,
       enabled: options?.recallEnabled ?? true,
+      window: {
+        ...DEFAULT_RECALL_SETTINGS.window,
+        enabled: options?.windowEnabled ?? DEFAULT_RECALL_SETTINGS.window.enabled,
+      },
+      push: {
+        ...DEFAULT_RECALL_SETTINGS.push,
+        enabled: options?.pushEnabled ?? DEFAULT_RECALL_SETTINGS.push.enabled,
+        timeoutMs: options?.pushTimeoutMs ?? DEFAULT_RECALL_SETTINGS.push.timeoutMs,
+      },
     };
 
     const prewarm = vi.fn(
@@ -202,7 +222,7 @@ describe('recall-events: dual-stage prewarm, dryRun gating, and event forwarding
     const host = createHostClient(api);
     const binding = attachRecallEvents({ host, runtime });
 
-    return { emitter, chat, stCtx, prewarm, binding, host };
+    return { emitter, chat, stCtx, prewarm, binding, host, store, stableIdSpy };
   }
 
   it('runs single-flight prewarm across generate_interceptor and GENERATE_AFTER_DATA, reading user text from raw chat (not #send_textarea)', async () => {
@@ -356,5 +376,106 @@ describe('recall-events: dual-stage prewarm, dryRun gating, and event forwarding
     expect(getRecallSingletonBridge().getFrozenExtra()).toBeNull();
 
     binding.dispose();
+  });
+
+  it('captures prewarmDeadline at generation entry before async reads and uses tight window-only budget (P1-10)', async () => {
+    const h = setupHarness({
+      windowEnabled: true,
+      pushEnabled: false,
+      pushTimeoutMs: 12_000,
+      agentModeDelayMs: 35,
+    });
+
+    const beforeEntry = performance.now();
+    await h.emitter.emit('generation_started', 'normal', {}, false);
+    const afterReady = performance.now();
+    await window.ttPersistReaderRecallInterceptor!(h.chat, 4096, vi.fn(), 'normal');
+
+    expect(h.prewarm).toHaveBeenCalledTimes(1);
+    const frame = h.prewarm.mock.calls[0][0] as GenerationFrame;
+    expect(typeof frame.prewarmDeadline).toBe('number');
+    // Must use tight window-only budget (1500ms), NOT pushTimeoutMs (12000ms), captured BEFORE the 35ms delay
+    const expectedMax = beforeEntry + WINDOW_ONLY_PREWARM_BUDGET_MS + 15;
+    expect(frame.prewarmDeadline!).toBeLessThanOrEqual(expectedMax);
+    expect(frame.prewarmDeadline! - afterReady).toBeLessThan(WINDOW_ONLY_PREWARM_BUDGET_MS);
+
+    h.binding.dispose();
+  });
+
+  it('short-circuits with zero async prewarm overhead in Pull-only mode (P1-10)', async () => {
+    const h = setupHarness({
+      recallEnabled: true,
+      windowEnabled: false,
+      pushEnabled: false,
+    });
+
+    await h.emitter.emit('generation_started', 'normal', {}, false);
+    await window.ttPersistReaderRecallInterceptor!(h.chat, 4096, vi.fn(), 'normal');
+    await h.emitter.emit('generate_after_data', {}, false);
+
+    expect(h.store.tryGetJson).not.toHaveBeenCalled();
+    expect(h.stableIdSpy).not.toHaveBeenCalled();
+    expect(h.prewarm).not.toHaveBeenCalled();
+    expect(getRecallSingletonBridge().getFrozenExtra()).toBeNull();
+
+    h.binding.dispose();
+  });
+
+  it('re-reads fresh user message and sets latePrewarm=true when GENERATE_AFTER_DATA runs without generate_interceptor (P1-11)', async () => {
+    const chat: RawChatMessage[] = [
+      { name: 'Player', is_user: true, mes: 'Old turn 1 user message' },
+      { name: 'Narrator', is_user: false, mes: 'Turn 1 reply' },
+    ];
+    const h = setupHarness({ chat, pushEnabled: true });
+
+    await h.emitter.emit('generation_started', 'normal', {}, false);
+    // Simulate host appending the new user message AFTER GENERATION_STARTED and skipping generate_interceptor
+    chat.push({ name: 'Player', is_user: true, mes: 'Fresh turn 2 user message' });
+    await h.emitter.emit('generate_after_data', {}, false);
+
+    expect(h.prewarm).toHaveBeenCalledTimes(1);
+    const frame = h.prewarm.mock.calls[0][0] as GenerationFrame;
+    expect(frame.latestUserMessage).toBe('Fresh turn 2 user message');
+    expect(frame.latePrewarm).toBe(true);
+
+    h.binding.dispose();
+  });
+
+  it('does NOT abort active real generation or wipe frozen recall on nested dryRun/quiet generations (N11)', async () => {
+    const h = setupHarness({ pushEnabled: true });
+
+    await h.emitter.emit('generation_started', 'normal', {}, false);
+    await window.ttPersistReaderRecallInterceptor!(h.chat, 4096, vi.fn(), 'normal');
+
+    expect(h.prewarm).toHaveBeenCalledTimes(1);
+    const realFrame = h.prewarm.mock.calls[0][0] as GenerationFrame;
+    expect(realFrame.signal.aborted).toBe(false);
+    expect(getRecallSingletonBridge().getFrozenExtra()?.generationId).toBe(realFrame.id);
+
+    // Nested dryRun generation fires completely inside the active real generation
+    await h.emitter.emit('generation_started', 'normal', {}, true);
+    await window.ttPersistReaderRecallInterceptor!(h.chat, 4096, vi.fn(), 'normal');
+    await h.emitter.emit('generate_after_data', {}, true);
+    await h.emitter.emit('generation_ended');
+
+    // Outer real generation must remain intact and un-aborted
+    expect(realFrame.signal.aborted).toBe(false);
+    expect(getRecallSingletonBridge().getFrozenExtra()?.generationId).toBe(realFrame.id);
+
+    // Nested quiet generation also leaves real generation untouched
+    await h.emitter.emit('generation_started', 'quiet', {}, false);
+    await window.ttPersistReaderRecallInterceptor!(h.chat, 4096, vi.fn(), 'quiet');
+    await h.emitter.emit('generate_after_data', {}, false);
+    await h.emitter.emit('generation_stopped');
+
+    expect(realFrame.signal.aborted).toBe(false);
+    expect(getRecallSingletonBridge().getFrozenExtra()?.generationId).toBe(realFrame.id);
+    expect(h.prewarm).toHaveBeenCalledTimes(1);
+
+    // Real generation ends -> now frozen recall clears cleanly
+    await h.emitter.emit('generation_ended');
+    expect(getRecallSingletonBridge().getFrozenExtra()).toBeNull();
+
+    h.binding.dispose();
   });
 });

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, onMounted, ref } from 'vue';
+import { computed, inject, onMounted, provide, ref } from 'vue';
 import { useI18n } from '../../i18n';
 import {
   RECALL_UI_KEY,
@@ -7,6 +7,7 @@ import {
   type RecallUiPort,
 } from '../../recall/contracts';
 import Icon from '../Icon.vue';
+import { RECALL_DRAFT_REGISTRY_KEY, type DraftFlushFn } from './draft-flush';
 import RecallSandbox from './RecallSandbox.vue';
 import RecallSettings from './RecallSettings.vue';
 import RecallTraceDetail from './RecallTraceDetail.vue';
@@ -25,6 +26,32 @@ const { t } = useI18n();
 const activeTab = ref<RecallSubTab>('settings');
 const traceFilter = ref<'all' | RecallTraceKind>('all');
 const selectedTraceId = ref<string | null>(null);
+const retryingSave = ref(false);
+
+const draftFlushers = new Set<DraftFlushFn>();
+
+function flushDrafts(): Promise<void> | null {
+  const pending: Promise<void>[] = [];
+  for (const fn of Array.from(draftFlushers)) {
+    const result = fn();
+    if (result && typeof (result as Promise<void>).then === 'function') {
+      pending.push(result);
+    }
+  }
+  return pending.length > 0 ? Promise.allSettled(pending).then(() => undefined) : null;
+}
+
+provide(RECALL_DRAFT_REGISTRY_KEY, {
+  register(fn: DraftFlushFn) {
+    draftFlushers.add(fn);
+    return () => {
+      draftFlushers.delete(fn);
+    };
+  },
+  flushAll: flushDrafts,
+});
+
+defineExpose({ flushDrafts });
 
 const filteredSortedTraces = computed(() => {
   const port = ui.value;
@@ -47,13 +74,37 @@ const selectedTrace = computed(() => {
   return list[0];
 });
 
+function selectTab(tab: RecallSubTab) {
+  if (activeTab.value === tab) return;
+  void flushDrafts();
+  activeTab.value = tab;
+}
+
 function onSelectTrace(id: string) {
   selectedTraceId.value = id;
 }
 
-function onClearTraces() {
-  ui.value?.clearTraces();
+function onSetTraceScope(scope: 'current-chat' | 'all') {
+  ui.value?.setTraceScope(scope);
   selectedTraceId.value = null;
+}
+
+function onClearTraces() {
+  const port = ui.value;
+  if (!port) return;
+  port.clearTraces(port.traceScope.value);
+  selectedTraceId.value = null;
+}
+
+async function onRetrySaveSettings() {
+  const port = ui.value;
+  if (!port || retryingSave.value) return;
+  retryingSave.value = true;
+  try {
+    await port.retrySaveSettings();
+  } finally {
+    retryingSave.value = false;
+  }
 }
 
 onMounted(() => {
@@ -81,7 +132,7 @@ onMounted(() => {
           :class="{ 'is-active': activeTab === 'settings' }"
           :aria-selected="activeTab === 'settings'"
           data-recall-tab="settings"
-          @click="activeTab = 'settings'"
+          @click="selectTab('settings')"
         >
           <Icon name="sliders" :size="13" />
           <span>{{ t('recall.tabSettings') }}</span>
@@ -94,7 +145,7 @@ onMounted(() => {
           :class="{ 'is-active': activeTab === 'traces' }"
           :aria-selected="activeTab === 'traces'"
           data-recall-tab="traces"
-          @click="activeTab = 'traces'"
+          @click="selectTab('traces')"
         >
           <Icon name="activity" :size="13" />
           <span>{{ t('recall.tabTraces') }}</span>
@@ -110,12 +161,49 @@ onMounted(() => {
           :class="{ 'is-active': activeTab === 'sandbox' }"
           :aria-selected="activeTab === 'sandbox'"
           data-recall-tab="sandbox"
-          @click="activeTab = 'sandbox'"
+          @click="selectTab('sandbox')"
         >
           <Icon name="search" :size="13" />
           <span>{{ t('recall.tabSandbox') }}</span>
         </button>
       </nav>
+    </div>
+
+    <!-- Settings Save Error Banner (P2-1) -->
+    <div
+      v-if="ui.settingsSaveError.value"
+      class="ttpr-banner is-error ttpr-recall-save-error-banner"
+      role="alert"
+    >
+      <span class="ttpr-recall-banner-msg">
+        <Icon name="alert" :size="14" />
+        <span>{{ t('recall.settingsSaveError', { message: ui.settingsSaveError.value }) }}</span>
+      </span>
+      <div class="ttpr-banner-actions">
+        <button
+          type="button"
+          class="ttpr-chip-btn ttpr-recall-retry-save-btn"
+          :disabled="retryingSave"
+          @click="onRetrySaveSettings"
+        >
+          <Icon name="refresh" :size="12" />
+          <span>
+            {{ retryingSave ? t('recall.settingsRetryingSave') : t('recall.settingsRetrySave') }}
+          </span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Credential Error Banner when away from Settings tab -->
+    <div
+      v-if="ui.credentialError.value && activeTab !== 'settings'"
+      class="ttpr-banner is-error ttpr-recall-cred-error-banner"
+      role="alert"
+    >
+      <span class="ttpr-recall-banner-msg">
+        <Icon name="alert" :size="14" />
+        <span>{{ t('recall.credErrorBanner', { message: ui.credentialError.value }) }}</span>
+      </span>
     </div>
 
     <!-- Active Sub-Tab Body -->
@@ -127,14 +215,19 @@ onMounted(() => {
           :traces="ui.traces.value"
           :selected-id="selectedTrace?.id ?? null"
           :filter="traceFilter"
+          :trace-scope="ui.traceScope.value"
+          :current-chat-id="ui.currentChatId.value"
           @select="onSelectTrace"
           @update:filter="traceFilter = $event"
+          @update:trace-scope="onSetTraceScope"
           @clear="onClearTraces"
         />
         <RecallTraceDetail :trace="selectedTrace" />
       </div>
 
-      <RecallSandbox v-else :recall-ui="ui" />
+      <KeepAlive>
+        <RecallSandbox v-if="activeTab === 'sandbox'" :recall-ui="ui" />
+      </KeepAlive>
     </div>
   </div>
 </template>

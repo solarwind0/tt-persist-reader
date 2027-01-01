@@ -30,6 +30,7 @@ const triedLoadEarlier = ref(false);
 const modalEl = ref<HTMLElement | null>(null);
 const appearanceWrapEl = ref<HTMLElement | null>(null);
 const metaWrapEl = ref<HTMLElement | null>(null);
+const recallConsoleRef = ref<InstanceType<typeof RecallConsole> | null>(null);
 
 let previouslyFocusedEl: HTMLElement | null = null;
 
@@ -112,6 +113,7 @@ watch(
       showMetaInfo.value = false;
       triedLoadEarlier.value = false;
       if (prevOpen) {
+        flushRecallDrafts();
         viewSurface.value = 'reader';
       }
     }
@@ -135,7 +137,19 @@ watch(
   { flush: 'post' },
 );
 
+function flushRecallDrafts() {
+  if (viewSurface.value === 'recall') {
+    void recallConsoleRef.value?.flushDrafts();
+  }
+}
+
+function closeModal() {
+  flushRecallDrafts();
+  props.controller.close();
+}
+
 function selectReaderMode(mode: ReaderViewMode) {
+  flushRecallDrafts();
   viewSurface.value = 'reader';
   void props.controller.setViewMode(mode);
 }
@@ -148,6 +162,7 @@ function selectRecallSurface() {
 
 function onRefreshClick() {
   if (viewSurface.value === 'recall' && recallUi) {
+    flushRecallDrafts();
     void recallUi.refreshIndexStats();
     return;
   }
@@ -193,7 +208,7 @@ function onKeyDown(e: KeyboardEvent) {
     } else if (showMetaInfo.value) {
       showMetaInfo.value = false;
     } else {
-      props.controller.close();
+      closeModal();
     }
     return;
   }
@@ -258,7 +273,7 @@ onUnmounted(() => {
     role="dialog"
     aria-modal="true"
     :aria-label="t('app.title')"
-    @click.self="controller.close()"
+    @click.self="closeModal"
   >
     <div ref="modalEl" class="ttpr-modal" tabindex="-1">
       <!-- Calm Editorial Masthead -->
@@ -425,7 +440,7 @@ onUnmounted(() => {
             type="button"
             class="ttpr-ghost-icon-btn"
             :title="t('app.close')"
-            @click="controller.close()"
+            @click="closeModal"
           >
             <Icon name="close" :size="16" />
           </button>
@@ -509,7 +524,11 @@ onUnmounted(() => {
 
       <!-- Main Body -->
       <div class="ttpr-body">
-        <RecallConsole v-if="viewSurface === 'recall' && recallUi" :recall-ui="recallUi" />
+        <RecallConsole
+          v-if="viewSurface === 'recall' && recallUi"
+          ref="recallConsoleRef"
+          :recall-ui="recallUi"
+        />
 
         <div v-else-if="!controller.hostAvailable.value" class="ttpr-empty-state">
           {{ t('app.noHost') }}

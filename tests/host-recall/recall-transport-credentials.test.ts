@@ -13,6 +13,7 @@ import { createRecallStorePort } from '../../src/host/recall-store';
 import {
   buildModelFetchUrl,
   createRecallTransport,
+  RecallTransportError,
   sanitizeSecretText,
 } from '../../src/host/recall-transport';
 import type { ExtensionStoreApi } from '../../src/host/types';
@@ -186,6 +187,174 @@ describe('recall-credentials & recall-settings-store: strict secret isolation', 
 
     await settingsStore.dispose();
   });
+
+  it('distinguishes missing persisted key vs store read failure and never reports configured:false on read error (P0-1)', async () => {
+    const extStore = createMemoryExtensionStore();
+    extStore.tryGetJson = vi.fn(async () => {
+      throw new Error('SQLite busy');
+    });
+    const creds = createRecallCredentialsStore(() => extStore, 'extension-store');
+
+    const status = await creds.getStatus('embedding');
+    expect(status.configured).not.toBe(false);
+    expect(status.storage).toBe('extension-store');
+    expect(status.error).toBeTruthy();
+
+    creds.dispose();
+  });
+
+  it('never deletes persisted key during extension-store -> session migration if read fails (P0-1)', async () => {
+    const extStore = createMemoryExtensionStore();
+    const deleteSpy = vi.spyOn(extStore, 'deleteJson');
+    extStore.jsonData.set(`tt-persist-reader::${RECALL_SECRETS_TABLE}::embedding`, {
+      apiKey: 'sk-preciouskey1234567890',
+    });
+    extStore.tryGetJson = vi.fn(async () => {
+      throw new Error('IPC timeout');
+    });
+    const creds = createRecallCredentialsStore(() => extStore, 'extension-store');
+
+    await expect(creds.switchStorageMode('session')).rejects.toThrow(/Failed to read credential/i);
+    expect(deleteSpy).not.toHaveBeenCalled();
+    expect(creds.getStorageMode()).toBe('extension-store');
+    expect(extStore.jsonData.has(`tt-persist-reader::${RECALL_SECRETS_TABLE}::embedding`)).toBe(true);
+
+    creds.dispose();
+  });
+
+  it('keeps in-memory cache and truthful status when clear deleteJson fails (P0-1)', async () => {
+    const extStore = createMemoryExtensionStore();
+    const creds = createRecallCredentialsStore(() => extStore, 'extension-store');
+    const oldKey = 'sk-existingkey11112222abcd';
+    await creds.save('embedding', oldKey);
+
+    extStore.deleteJson = vi.fn(async () => {
+      throw new Error('Disk read-only');
+    });
+
+    const cleared = await creds.clear('embedding');
+    expect(cleared.configured).toBe(true);
+    expect(cleared.storage).toBe('extension-store');
+    expect(cleared.maskedPreview).toBe('sk-***abcd');
+    expect(cleared.error).toMatch(/Disk read-only/i);
+    expect(await creds.getApiKey('embedding')).toBe(oldKey);
+
+    creds.dispose();
+  });
+
+  it('keeps getApiKey and CredentialStatus strictly aligned on save overwrite failure (P0-1)', async () => {
+    const extStore = createMemoryExtensionStore();
+    const creds = createRecallCredentialsStore(() => extStore, 'extension-store');
+    const oldKey = 'sk-oldkey111122223333aaaa';
+    const newKey = 'sk-newkey999988887777zzzz';
+    await creds.save('embedding', oldKey);
+
+    extStore.setJson = vi.fn(async () => {
+      throw new Error(`Write denied for ${newKey}`);
+    });
+
+    const status = await creds.save('embedding', newKey);
+    expect(status.configured).toBe(true);
+    expect(status.storage).toBe('extension-store');
+    expect(status.maskedPreview).toBe('sk-***aaaa');
+    expect(status.error).toBeTruthy();
+    expect(status.error).not.toContain(newKey);
+    expect(await creds.getApiKey('embedding')).toBe(oldKey);
+    expect(await creds.getStatus('embedding')).toEqual({
+      configured: true,
+      storage: 'extension-store',
+      maskedPreview: 'sk-***aaaa',
+    });
+
+    creds.dispose();
+  });
+
+  it('does not advance persistedRev on settings write failure and recovers on retrySave (P2-1)', async () => {
+    const extStore = createMemoryExtensionStore();
+    let shouldFail = true;
+    const origSetJson = extStore.setJson.bind(extStore);
+    extStore.setJson = vi.fn(async (opts) => {
+      if (shouldFail) throw new Error('Quota exceeded');
+      await origSetJson(opts);
+    });
+
+    const errors: Array<string | null> = [];
+    const settingsStore = createRecallSettingsStore(() => extStore, {
+      onPersistStateChange: (err) => errors.push(err),
+    });
+
+    await settingsStore.load();
+    await settingsStore.update({ enabled: true });
+
+    expect(settingsStore.getSaveError()).toMatch(/Quota exceeded/i);
+    expect(settingsStore.hasPendingChanges()).toBe(true);
+    expect(extStore.jsonData.size).toBe(0);
+
+    shouldFail = false;
+    await settingsStore.retrySave();
+    expect(settingsStore.getSaveError()).toBeNull();
+    expect(settingsStore.hasPendingChanges()).toBe(false);
+    expect(extStore.jsonData.has(`tt-persist-reader::${RECALL_SETTINGS_TABLE}::settings`)).toBe(true);
+    expect(errors.at(-1)).toBeNull();
+
+    await settingsStore.dispose();
+  });
+
+  it('merges persisted settings before replaying pre-load patches so early toggles never wipe saved config (N01)', async () => {
+    const extStore = createMemoryExtensionStore();
+    extStore.jsonData.set(`tt-persist-reader::${RECALL_SETTINGS_TABLE}::settings`, {
+      schemaVersion: 1,
+      enabled: false,
+      embedding: {
+        endpoint: 'https://custom.example/v1',
+        model: 'custom-saved-model',
+        dimensions: 512,
+        batchSize: 8,
+        useProxy: false,
+      },
+      pull: {
+        enabled: true,
+        topK: 7,
+        excludeRecentLines: 12,
+        contextLines: 2,
+        maxTotalHits: 20,
+        maxTotalChars: 5000,
+        allowCustomFilePath: true,
+      },
+    });
+
+    let releaseLoad!: () => void;
+    const origTryGet = extStore.tryGetJson.bind(extStore);
+    extStore.tryGetJson = vi.fn(async (opts) => {
+      await new Promise<void>((resolve) => {
+        releaseLoad = resolve;
+      });
+      return await origTryGet(opts);
+    });
+
+    const settingsStore = createRecallSettingsStore(() => extStore);
+    const loadPromise = settingsStore.load();
+    // User toggles enabled BEFORE async load() finishes
+    settingsStore.applyPatch({ enabled: true }, { persist: true });
+
+    releaseLoad();
+    const loaded = await loadPromise;
+    await settingsStore.flush();
+
+    expect(loaded.enabled).toBe(true);
+    expect(loaded.embedding.model).toBe('custom-saved-model');
+    expect(loaded.embedding.dimensions).toBe(512);
+    expect(loaded.pull.topK).toBe(7);
+
+    const savedOnDisk = extStore.jsonData.get(
+      `tt-persist-reader::${RECALL_SETTINGS_TABLE}::settings`,
+    ) as { enabled: boolean; embedding: { model: string }; pull: { topK: number } };
+    expect(savedOnDisk.enabled).toBe(true);
+    expect(savedOnDisk.embedding.model).toBe('custom-saved-model');
+    expect(savedOnDisk.pull.topK).toBe(7);
+
+    await settingsStore.dispose();
+  });
 });
 
 describe('recall-transport: /proxy/ encoding and error sanitization', () => {
@@ -341,7 +510,134 @@ describe('recall-transport: /proxy/ encoding and error sanitization', () => {
         { endpoint: 'https://example.test/v1', useProxy: false, body: {} },
         ac.signal,
       ),
-    ).rejects.toMatchObject({ name: 'AbortError' });
+    ).rejects.toMatchObject({ name: 'AbortError', code: 'aborted' });
+  });
+
+  it('assigns structured secret-free error codes across HTTP, proxy-blocked, timeout, endpoint, and credential errors (P2-2)', async () => {
+    const extStore = createMemoryExtensionStore();
+    const creds = createRecallCredentialsStore(() => extStore, 'session');
+    const secret = 'sk-codemasksecret12345678';
+
+    // 1. invalid-endpoint
+    const transportNoKey = createRecallTransport({
+      credentials: creds,
+      fetchImpl: vi.fn() as unknown as typeof fetch,
+    });
+    await expect(
+      transportNoKey.requestModel(
+        'embedding',
+        { endpoint: 'ftp://invalid.test/v1', useProxy: false, body: {} },
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ name: 'RecallTransportError', code: 'invalid-endpoint' });
+
+    // 2. missing-credential on remote host
+    await expect(
+      transportNoKey.requestModel(
+        'embedding',
+        { endpoint: 'https://remote.example/v1', useProxy: false, body: {} },
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ name: 'RecallTransportError', code: 'missing-credential' });
+
+    // Loopback endpoint works without API key
+    const localFetch = vi.fn(async () =>
+      new Response(JSON.stringify({ data: [{ embedding: [0.5] }] }), { status: 200 }),
+    );
+    const localTransport = createRecallTransport({
+      credentials: creds,
+      fetchImpl: localFetch as unknown as typeof fetch,
+    });
+    await expect(
+      localTransport.requestModel(
+        'embedding',
+        { endpoint: 'http://localhost:11434/v1', useProxy: false, body: {} },
+        new AbortController().signal,
+      ),
+    ).resolves.toEqual({ data: [{ embedding: [0.5] }] });
+
+    await creds.save('embedding', secret);
+
+    // 3. HTTP status codes (401, 404, 429) without leaking raw response bodies
+    for (const status of [401, 404, 429] as const) {
+      const fetchHttp = vi.fn(async () =>
+        new Response(`RAW_BODY_LEAK ${secret} internal_trace_xyz`, {
+          status,
+          statusText: 'Err',
+        }),
+      );
+      const t = createRecallTransport({
+        credentials: creds,
+        fetchImpl: fetchHttp as unknown as typeof fetch,
+      });
+      let caught: RecallTransportError | null = null;
+      try {
+        await t.requestModel(
+          'embedding',
+          { endpoint: 'https://remote.example/v1', useProxy: false, body: {} },
+          new AbortController().signal,
+        );
+      } catch (err) {
+        caught = err as RecallTransportError;
+      }
+      expect(caught).toBeInstanceOf(RecallTransportError);
+      expect(caught!.code).toBe(`http-${status}`);
+      expect(caught!.status).toBe(status);
+      expect(caught!.message).not.toContain('RAW_BODY_LEAK');
+      expect(caught!.message).not.toContain(secret);
+    }
+
+    // 4. proxy-blocked on useProxy + 403 proxy rejection
+    const fetchProxyBlocked = vi.fn(async () =>
+      new Response('Target host not allowed by proxy allowlist', {
+        status: 403,
+        statusText: 'Forbidden',
+      }),
+    );
+    const proxyTransport = createRecallTransport({
+      credentials: creds,
+      fetchImpl: fetchProxyBlocked as unknown as typeof fetch,
+    });
+    await expect(
+      proxyTransport.requestModel(
+        'embedding',
+        { endpoint: 'https://remote.example/v1', useProxy: true, body: {} },
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ name: 'RecallTransportError', code: 'proxy-blocked', status: 403 });
+
+    // 5. timeout & network-error
+    const fetchTimeout = vi.fn(async () => {
+      const err = new Error('The operation timed out');
+      err.name = 'TimeoutError';
+      throw err;
+    });
+    const timeoutTransport = createRecallTransport({
+      credentials: creds,
+      fetchImpl: fetchTimeout as unknown as typeof fetch,
+    });
+    await expect(
+      timeoutTransport.requestModel(
+        'embedding',
+        { endpoint: 'https://remote.example/v1', useProxy: false, body: {} },
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ name: 'RecallTransportError', code: 'timeout' });
+
+    const fetchNet = vi.fn(async () => {
+      throw new TypeError('Failed to fetch');
+    });
+    const netTransport = createRecallTransport({
+      credentials: creds,
+      fetchImpl: fetchNet as unknown as typeof fetch,
+    });
+    await expect(
+      netTransport.requestModel(
+        'embedding',
+        { endpoint: 'https://remote.example/v1', useProxy: false, body: {} },
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ name: 'RecallTransportError', code: 'network-error' });
   });
 });
 

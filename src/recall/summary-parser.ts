@@ -63,14 +63,20 @@ export function computeContentHash(text: string) {
 function* chunks(line: string) {
   const chars = Array.from(line);
   let start = 0;
+  let offset = 0;
   while (start < chars.length) {
     let end = Math.min(start + 200, chars.length);
     if (end < chars.length) {
       while (end > start && !/[\p{P}\s]/u.test(chars[end - 1])) end--;
       if (end === start) end = start + 200;
     }
-    const chunk = chars.slice(start, end).join('').trim();
-    if (chunk) yield chunk;
+    const raw = chars.slice(start, end).join('');
+    const text = raw.trim();
+    if (text) {
+      const charStart = offset + raw.indexOf(text);
+      yield { text, charStart, charEnd: charStart + text.length };
+    }
+    offset += raw.length;
     start = end;
   }
 }
@@ -89,8 +95,8 @@ export function parseSummaryDocument(text: string, meta: DocumentMeta): SummaryD
     logicalLines.push({ lineNo, ordinal, text: lineText });
     let chunkIndex = 0;
     for (const chunk of chunks(lineText)) {
-      const bytes = encoder.encode(chunk);
-      entries.push({ lineNo, ordinal, chunkIndex: chunkIndex++, text: chunk, lineText,
+      const bytes = encoder.encode(chunk.text);
+      entries.push({ lineNo, ordinal, chunkIndex: chunkIndex++, ...chunk, lineText,
         hash: sha256(bytes), byteLength: bytes.length });
     }
   });
